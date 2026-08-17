@@ -2,9 +2,11 @@
 
 Kept separate from the API layer -- this module only orchestrates the
 node functions in app/graph/nodes.py. `build_graph` is the one place that
-wires real infrastructure (an `LLMProvider`, a DB session factory) into
-the `triage` node; every other node stays a pure stub with no
-infrastructure dependency at all. See docs/DECISIONS.md ADR-020, ADR-021.
+wires real infrastructure (an `LLMProvider`, a `ScenarioEnvironment`, a DB
+session factory) into the `triage` and investigation nodes; every node
+from `evidence_aggregation` onward stays a pure stub with no
+infrastructure dependency at all. See docs/DECISIONS.md ADR-020, ADR-021,
+ADR-022.
 """
 
 from collections.abc import Callable
@@ -17,14 +19,12 @@ from sqlalchemy.orm import Session
 from app.db.session import SessionLocal
 from app.graph.nodes import (
     action_planning_node,
-    deployment_investigation_node,
     disagreement_gate_node,
     evidence_aggregation_node,
     final_report_node,
     human_approval_node,
-    logs_investigation_node,
+    make_investigation_node,
     make_triage_node,
-    metrics_investigation_node,
     prepare_reinvestigation_node,
     rca_node,
     route_after_aggregation,
@@ -33,6 +33,8 @@ from app.graph.nodes import (
 )
 from app.graph.state import IncidentState
 from app.llm import LLMProvider, get_llm_provider
+from app.spe.base import ScenarioEnvironment
+from app.spe.n_plus_one import NPlusOneScenario
 
 INVESTIGATION_BRANCH_NODES = ("logs_investigation", "metrics_investigation", "deployment_investigation")
 
@@ -41,20 +43,40 @@ def build_graph(
     checkpointer: BaseCheckpointSaver | None = None,
     *,
     llm_provider: LLMProvider | None = None,
+    scenario: ScenarioEnvironment | None = None,
     session_factory: Callable[[], Session] = SessionLocal,
 ) -> CompiledStateGraph:
     """`llm_provider` defaults to `get_llm_provider()` (Milestone 4's
     factory -- `MockProvider` unless `LLM_PROVIDER=gemini` is configured).
-    Tests should pass a `MockProvider` explicitly rather than rely on the
-    default, so test behavior doesn't silently change if `.env` changes.
+    `scenario` defaults to a fresh default-seed `NPlusOneScenario()`
+    (Milestone 3) -- the only scenario that exists yet; which scenario an
+    incident should be investigated against isn't part of the
+    architecture yet (see docs/DECISIONS.md ADR-022). Tests should pass
+    both explicitly rather than rely on the defaults, so test behavior
+    doesn't silently change if `.env` changes or the default scenario's
+    generation logic changes.
     """
+    scenario = scenario or NPlusOneScenario()
     graph = StateGraph(IncidentState)
 
-    triage_node = make_triage_node(llm_provider or get_llm_provider(), session_factory)
-    graph.add_node("triage", triage_node)
-    graph.add_node("logs_investigation", logs_investigation_node)
-    graph.add_node("metrics_investigation", metrics_investigation_node)
-    graph.add_node("deployment_investigation", deployment_investigation_node)
+    resolved_llm = llm_provider or get_llm_provider()
+    graph.add_node("triage", make_triage_node(resolved_llm, session_factory))
+    graph.add_node(
+        "logs_investigation",
+        make_investigation_node("logs", llm=resolved_llm, scenario=scenario, session_factory=session_factory),
+    )
+    graph.add_node(
+        "metrics_investigation",
+        make_investigation_node(
+            "metrics", llm=resolved_llm, scenario=scenario, session_factory=session_factory
+        ),
+    )
+    graph.add_node(
+        "deployment_investigation",
+        make_investigation_node(
+            "deployment", llm=resolved_llm, scenario=scenario, session_factory=session_factory
+        ),
+    )
     graph.add_node("evidence_aggregation", evidence_aggregation_node)
     graph.add_node("rca", rca_node)
     graph.add_node("disagreement_gate", disagreement_gate_node)
@@ -103,11 +125,14 @@ def run_incident_workflow(
     checkpointer: BaseCheckpointSaver | None = None,
     thread_id: str | None = None,
     llm_provider: LLMProvider | None = None,
+    scenario: ScenarioEnvironment | None = None,
     session_factory: Callable[[], Session] = SessionLocal,
 ) -> IncidentState:
     """Convenience wrapper: build, run to completion, and return a typed
     IncidentState (`.invoke()` itself returns a plain dict)."""
-    compiled = build_graph(checkpointer=checkpointer, llm_provider=llm_provider, session_factory=session_factory)
+    compiled = build_graph(
+        checkpointer=checkpointer, llm_provider=llm_provider, scenario=scenario, session_factory=session_factory
+    )
     config = {"configurable": {"thread_id": thread_id or str(state.incident_id)}} if checkpointer else None
     result = compiled.invoke(state, config=config)
     return IncidentState.model_validate(result)

@@ -1,13 +1,16 @@
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.agents.finding import FindingContent
+from app.agents.triage import Severity, TriageResult
 from app.config import get_settings
 from app.db.models import Incident
+from app.llm import MockProvider
 from app.repositories.incident_repository import IncidentRepository
 
 
@@ -59,3 +62,56 @@ def real_incident_id(db_engine: Engine) -> Generator[uuid.UUID, None, None]:
         if incident is not None:
             session.delete(incident)
             session.commit()
+
+
+class _CoherentMockProvider(MockProvider):
+    """A MockProvider that returns internally-consistent, realistic
+    responses for whatever schema a real graph run asks for
+    (`TriageResult` for triage, `FindingContent` for each investigation
+    agent) instead of relying on generic auto-fill.
+
+    Auto-fill (the base `MockProvider`'s default) produces random-but-valid
+    values with no guarantee of a matching service name or of confidence
+    landing above/below any particular threshold -- fine for testing a
+    single provider call in isolation, but unusable for a graph-level test
+    that needs the *whole run* to reliably reach a specific path (e.g.
+    "confidence >= 0.7 -> agreement"). An explicit `next_data`/`next_error`
+    set by the test still takes precedence over this default, so tests can
+    still target one specific call (e.g. force one branch's LLM call to
+    fail) while every other call in the same run stays coherent.
+    """
+
+    def __init__(
+        self, *, service: str = "checkout-service", finding_confidence: float = 0.9, **kwargs: object
+    ) -> None:
+        super().__init__(**kwargs)
+        self._service = service
+        self._finding_confidence = finding_confidence
+
+    def generate_structured(self, prompt: str, schema: type, *, system_prompt: str | None = None):  # noqa: ANN201
+        if self.next_data is None and self.next_error is None:
+            if schema is TriageResult:
+                self.next_data = TriageResult(
+                    severity=Severity.HIGH,
+                    affected_service=self._service,
+                    summary="coherent test-fixture triage summary",
+                    suspected_impact="coherent test-fixture suspected impact",
+                    investigation_plan=["logs", "metrics", "deployment"],
+                    confidence=0.8,
+                    reasoning_summary="coherent test-fixture reasoning",
+                )
+            elif schema is FindingContent:
+                self.next_data = FindingContent(
+                    summary="coherent test-fixture finding summary",
+                    confidence=self._finding_confidence,
+                    evidence_refs=[],
+                    reasoning_summary="coherent test-fixture reasoning",
+                )
+        return super().generate_structured(prompt, schema, system_prompt=system_prompt)
+
+
+@pytest.fixture
+def coherent_provider() -> Callable[..., MockProvider]:
+    """Factory fixture: `coherent_provider(finding_confidence=0.9, service="...")`
+    returns a `_CoherentMockProvider` -- see its docstring."""
+    return _CoherentMockProvider

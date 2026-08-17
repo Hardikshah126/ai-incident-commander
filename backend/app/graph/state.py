@@ -1,17 +1,18 @@
 """LangGraph state schema for the incident investigation workflow.
 
 This is workflow-execution state, not a copy of the persistence schema
-(backend/app/db/models.py). `incident_context` now holds the real Triage
-Agent's `TriageResult` (Milestone 6) -- the first state field backed by a
-real agent instead of a stub. Every other *Stub type below is still a
-stand-in only because no other real agent exists yet (Milestone 7+ will
-replace them one at a time the same way); once real agents persist real
-Finding/Hypothesis/VerificationResult/etc. rows, this state should hold
-`*_ids: list[uuid.UUID]` referencing those rows instead (see
-docs/DECISIONS.md ADR-020). Stub field names are deliberately different
-from the DB columns they'll eventually be replaced by (`summary` not
-`finding_text`, `source` not `evidence_source`, ...) so this is never
-mistaken for the real schema.
+(backend/app/db/models.py). `incident_context` (Milestone 6, `TriageResult`)
+and `findings`/`*_result.finding` (Milestone 7, `Finding`) now hold real
+agent output, each backed by real persisted rows (`AgentExecution`,
+`ToolCall`, `Evidence`, `Finding` -- backend/app/db/models.py) referenced
+by id (`agent_execution_ids`, `BranchResult.finding_id`,
+`BranchResult.evidence_ids`). Hypothesis/VerificationResult/Action/Report
+below are still *Stub stand-ins because RCA/Verification/Action-Planning/
+Human-Approval/Final-Report don't have real agents yet (Milestone 8+ will
+replace them one at a time the same way) -- see docs/DECISIONS.md ADR-020.
+Stub field names are deliberately different from the DB columns they'll
+eventually be replaced by (`summary` not `finding_text`, ...) so this is
+never mistaken for the real schema.
 """
 
 import enum
@@ -21,6 +22,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.agents.finding import Finding
 from app.agents.triage import TriageResult
 
 
@@ -50,17 +52,12 @@ class ApprovalStatus(str, enum.Enum):
 BranchName = Literal["logs", "metrics", "deployment"]
 
 
-class FindingStub(BaseModel):
-    source: BranchName
-    confidence: float
-    summary: str
-
-
 class BranchResult(BaseModel):
     branch: BranchName
     status: BranchStatus
-    finding: FindingStub | None = None
-    evidence_id: uuid.UUID | None = None
+    finding: Finding | None = None
+    finding_id: uuid.UUID | None = None
+    evidence_ids: list[uuid.UUID] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -123,7 +120,7 @@ class IncidentState(BaseModel):
     deployment_result: BranchResult | None = None
 
     # --- aggregated evidence (written only by evidence_aggregation_node) ---
-    findings: list[FindingStub] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
     evidence_ids: list[uuid.UUID] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 

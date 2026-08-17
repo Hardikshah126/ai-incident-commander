@@ -9,6 +9,7 @@ docs/DECISIONS.md ADR-020.
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
+from app.agents import finding as _finding
 from app.agents import triage as _triage
 from app.graph import state as _state
 
@@ -18,21 +19,24 @@ from app.graph import state as _state
 # allowlist is the only way to make (de)serializing our own state silent
 # and future-proof). Update this set whenever a new type is added to
 # IncidentState or to a real agent's structured result type.
-_ALLOWED_STATE_TYPES = {
-    (_state.__name__, name)
-    for name in (
-        "WorkflowStatus",
-        "BranchStatus",
-        "ApprovalStatus",
-        "FindingStub",
-        "BranchResult",
-        "HypothesisStub",
-        "VerificationResultStub",
-        "ActionStub",
-        "ReportStub",
-        "IncidentState",
-    )
-} | {(_triage.__name__, name) for name in ("Severity", "TriageResult")}
+_ALLOWED_STATE_TYPES = (
+    {
+        (_state.__name__, name)
+        for name in (
+            "WorkflowStatus",
+            "BranchStatus",
+            "ApprovalStatus",
+            "BranchResult",
+            "HypothesisStub",
+            "VerificationResultStub",
+            "ActionStub",
+            "ReportStub",
+            "IncidentState",
+        )
+    }
+    | {(_triage.__name__, name) for name in ("Severity", "TriageResult")}
+    | {(_finding.__name__, name) for name in ("Finding", "FindingContent")}
+)
 
 
 def new_checkpointer() -> InMemorySaver:

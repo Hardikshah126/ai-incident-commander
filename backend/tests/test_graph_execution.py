@@ -1,22 +1,21 @@
 """Normal end-to-end execution (agreement path) and final state shape.
 
-Milestone 6 note: triage is now the real agent (app.agents.triage), so
-any assertion touching `incident_context` needs a real, committed
-Incident row (`real_incident_id` fixture, conftest.py -- triage opens its
-own DB session per call) and an explicit MockProvider response for
-determinism (auto-filled mock output doesn't read `raw_trigger`
-semantically, so it can't be asserted to equal specific input values).
-`test_incident_context_derived_from_raw_trigger` was removed here as
-redundant with the stronger, dedicated
-tests/test_graph_triage_integration.py, which asserts the full
-`TriageResult` round-trips into state. Tests that don't touch
-`incident_context` are unaffected by triage's own success/failure and are
-unchanged.
+Milestone 7 note: all three investigation branches are now real agents
+too (app.agents.logs_investigation / metrics_investigation /
+deployment_investigation), each persisting its own AgentExecution --
+exactly like triage (Milestone 6), any test expecting the branches to
+*succeed* now needs a real, committed Incident row (`real_incident_id`
+fixture, conftest.py) and a coherent provider (`coherent_provider`
+fixture) so confidence-threshold-driven routing (agreement vs.
+disagreement) is deterministic rather than dependent on generic
+auto-fill's random-but-valid values. Tests that don't care whether
+investigation succeeds (e.g. just checking the return type) are
+unaffected and unchanged.
 """
 
 import uuid
+from collections.abc import Callable
 
-from app.agents.triage import Severity, TriageResult
 from app.graph import ApprovalStatus, IncidentState, WorkflowStatus, run_incident_workflow
 from app.llm import MockProvider
 
@@ -24,38 +23,40 @@ from app.llm import MockProvider
 def _new_state(incident_id: uuid.UUID | None = None, **kwargs: object) -> IncidentState:
     return IncidentState(
         incident_id=incident_id or uuid.uuid4(),
-        raw_trigger={"service": "checkout-service", "severity": "high"},
+        raw_trigger={"service": "candidate-search-service", "severity": "high"},
         **kwargs,
     )
 
 
-def test_end_to_end_agreement_path_reaches_complete() -> None:
-    result = run_incident_workflow(_new_state())
+def test_end_to_end_agreement_path_reaches_complete(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
+    result = run_incident_workflow(
+        _new_state(incident_id=real_incident_id), llm_provider=coherent_provider(finding_confidence=0.9)
+    )
 
     assert result.status is WorkflowStatus.COMPLETE
     assert result.disagreement is False
     assert result.investigation_iteration == 0
 
 
-def test_final_state_shape_on_the_agreement_path(real_incident_id: uuid.UUID) -> None:
-    canned = TriageResult(
-        severity=Severity.HIGH,
-        affected_service="checkout-service",
-        summary="elevated latency and errors",
-        suspected_impact="checkout requests degraded",
-        investigation_plan=["logs", "metrics", "deployment"],
-        confidence=0.8,
-        reasoning_summary="reported error spike",
-    )
+def test_final_state_shape_on_the_agreement_path(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     result = run_incident_workflow(
-        _new_state(incident_id=real_incident_id), llm_provider=MockProvider(next_data=canned)
+        _new_state(incident_id=real_incident_id),
+        llm_provider=coherent_provider(finding_confidence=0.9, service="candidate-search-service"),
     )
 
     # every stage left its mark on the final state
-    assert result.incident_context == canned
+    assert result.incident_context is not None
+    assert result.incident_context.affected_service == "candidate-search-service"
     assert set(result.investigation_plan) == {"logs", "metrics", "deployment"}
     assert len(result.findings) == 3
-    assert len(result.evidence_ids) == 3
+    # exact evidence count depends on how much real SPE data matched --
+    # not asserted here (see test_graph_investigation_integration.py for
+    # per-branch evidence-count assertions against the real scenario)
+    assert len(result.evidence_ids) > 0
     assert result.errors == []
     assert len(result.hypotheses) == 1
     assert result.overall_confidence is not None
@@ -71,6 +72,10 @@ def test_final_state_shape_on_the_agreement_path(real_incident_id: uuid.UUID) ->
 
 
 def test_run_incident_workflow_returns_a_typed_incident_state() -> None:
+    # doesn't need real_incident_id: even the graceful-degradation/
+    # terminal-failure path (a random, non-persisted incident_id) still
+    # returns a fully valid, typed IncidentState -- that's the property
+    # under test here, not investigation success.
     result = run_incident_workflow(_new_state())
 
     assert isinstance(result, IncidentState)

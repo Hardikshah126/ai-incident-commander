@@ -1,22 +1,34 @@
 """Agreement path, disagreement path, and the bounded reinvestigation loop.
 
 `force_low_confidence_until_iteration` is a test-only control on
-IncidentState (app/graph/state.py) -- real confidence comes from real
-agents starting Milestone 6+; this lets the routing logic be exercised
-deterministically before any of that exists.
+IncidentState (app/graph/state.py) -- it forces `rca_node`'s stub
+confidence output directly, so it reliably drives the disagreement gate
+regardless of what confidence value the real investigation agents'
+findings carry. All three investigation branches are real agents as of
+Milestone 7, so every test here needs a real, committed Incident row
+(`real_incident_id`) and a coherent provider (`coherent_provider`) so the
+3 branches reliably succeed (real branches persist an AgentExecution per
+call, which needs a real Incident to satisfy the FK) -- see
+tests/conftest.py.
 """
 
 import uuid
+from collections.abc import Callable
 
 from app.graph import IncidentState, WorkflowStatus, run_incident_workflow
+from app.llm import MockProvider
 
 
-def _new_state(**kwargs: object) -> IncidentState:
-    return IncidentState(incident_id=uuid.uuid4(), raw_trigger={"service": "checkout-service"}, **kwargs)
+def _new_state(incident_id: uuid.UUID, **kwargs: object) -> IncidentState:
+    return IncidentState(incident_id=incident_id, raw_trigger={"service": "checkout-service"}, **kwargs)
 
 
-def test_agreement_path_never_loops() -> None:
-    result = run_incident_workflow(_new_state())
+def test_agreement_path_never_loops(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
+    result = run_incident_workflow(
+        _new_state(real_incident_id), llm_provider=coherent_provider(finding_confidence=0.9)
+    )
 
     assert result.disagreement is False
     assert result.investigation_iteration == 0
@@ -25,10 +37,17 @@ def test_agreement_path_never_loops() -> None:
     assert result.verification_result.unresolved is False
 
 
-def test_disagreement_path_routes_back_to_investigation_and_resolves() -> None:
+def test_disagreement_path_routes_back_to_investigation_and_resolves(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     # low confidence for iteration 0 only -> exactly one loop-back, then
-    # resolves on iteration 1
-    result = run_incident_workflow(_new_state(force_low_confidence_until_iteration=1))
+    # resolves on iteration 1 (force_low overrides RCA's computed
+    # confidence on iteration 0; iteration 1 uses the real, coherent
+    # finding confidence, which is set safely above the 0.7 threshold)
+    result = run_incident_workflow(
+        _new_state(real_incident_id, force_low_confidence_until_iteration=1),
+        llm_provider=coherent_provider(finding_confidence=0.9),
+    )
 
     assert result.investigation_iteration == 1
     assert len(result.hypotheses) == 2  # one RCA pass per investigation pass
@@ -40,10 +59,13 @@ def test_disagreement_path_routes_back_to_investigation_and_resolves() -> None:
     assert result.status is WorkflowStatus.COMPLETE
 
 
-def test_disagreement_loop_is_bounded_at_max_investigation_iterations() -> None:
+def test_disagreement_loop_is_bounded_at_max_investigation_iterations(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     # persistent disagreement (never resolves) -- must not loop forever
     result = run_incident_workflow(
-        _new_state(force_low_confidence_until_iteration=999, max_investigation_iterations=2)
+        _new_state(real_incident_id, force_low_confidence_until_iteration=999, max_investigation_iterations=2),
+        llm_provider=coherent_provider(finding_confidence=0.9),
     )
 
     assert result.investigation_iteration == 2  # stopped exactly at the bound
@@ -52,9 +74,12 @@ def test_disagreement_loop_is_bounded_at_max_investigation_iterations() -> None:
     assert result.status is WorkflowStatus.COMPLETE  # still terminates cleanly
 
 
-def test_max_iteration_forces_verification_with_explicit_unresolved_state() -> None:
+def test_max_iteration_forces_verification_with_explicit_unresolved_state(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     result = run_incident_workflow(
-        _new_state(force_low_confidence_until_iteration=999, max_investigation_iterations=1)
+        _new_state(real_incident_id, force_low_confidence_until_iteration=999, max_investigation_iterations=1),
+        llm_provider=coherent_provider(finding_confidence=0.9),
     )
 
     assert result.verification_result is not None
@@ -64,12 +89,16 @@ def test_max_iteration_forces_verification_with_explicit_unresolved_state() -> N
     assert "unresolved disagreement" in result.verification_result.summary
 
 
-def test_loop_bound_is_configurable_and_respected() -> None:
+def test_loop_bound_is_configurable_and_respected(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     result_bound_0 = run_incident_workflow(
-        _new_state(force_low_confidence_until_iteration=999, max_investigation_iterations=0)
+        _new_state(real_incident_id, force_low_confidence_until_iteration=999, max_investigation_iterations=0),
+        llm_provider=coherent_provider(finding_confidence=0.9),
     )
     result_bound_3 = run_incident_workflow(
-        _new_state(force_low_confidence_until_iteration=999, max_investigation_iterations=3)
+        _new_state(real_incident_id, force_low_confidence_until_iteration=999, max_investigation_iterations=3),
+        llm_provider=coherent_provider(finding_confidence=0.9),
     )
 
     assert result_bound_0.investigation_iteration == 0  # no retries at all

@@ -1,8 +1,16 @@
 """LangGraph checkpointing (app/graph/checkpoint.py) -- the smallest
 local/dev mechanism satisfying "resume from persisted workflow state"
-without new infrastructure (no Redis; see docs/DECISIONS.md ADR-020)."""
+without new infrastructure (no Redis; see docs/DECISIONS.md ADR-020).
+
+All three investigation branches are real, persistence-touching agents as
+of Milestone 7 (same as triage since Milestone 6), so every test that
+needs them to actually succeed uses a real, committed Incident row
+(`real_incident_id`) and a coherent provider (`coherent_provider`) -- see
+tests/conftest.py.
+"""
 
 import uuid
+from collections.abc import Callable
 
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -14,43 +22,59 @@ from app.llm import MockProvider
 from app.repositories.incident_repository import IncidentRepository
 
 
-def test_workflow_runs_identically_with_or_without_a_checkpointer() -> None:
-    incident_id = uuid.uuid4()
-    state = IncidentState(incident_id=incident_id, raw_trigger={"service": "checkout-service"})
+def test_workflow_runs_identically_with_or_without_a_checkpointer(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
+    state = IncidentState(incident_id=real_incident_id, raw_trigger={"service": "checkout-service"})
 
-    without = run_incident_workflow(state)
+    without = run_incident_workflow(state, llm_provider=coherent_provider(finding_confidence=0.9))
     with_checkpoint = run_incident_workflow(
-        state, checkpointer=new_checkpointer(), thread_id=str(incident_id)
+        state,
+        checkpointer=new_checkpointer(),
+        thread_id=str(real_incident_id),
+        llm_provider=coherent_provider(finding_confidence=0.9),
     )
 
     assert without.status == with_checkpoint.status == WorkflowStatus.COMPLETE
     assert len(without.findings) == len(with_checkpoint.findings) == 3
 
 
-def test_completed_workflow_state_can_be_retrieved_from_the_checkpointer() -> None:
+def test_completed_workflow_state_can_be_retrieved_from_the_checkpointer(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     checkpointer = new_checkpointer()
-    incident_id = uuid.uuid4()
-    state = IncidentState(incident_id=incident_id, raw_trigger={"service": "checkout-service"})
+    state = IncidentState(incident_id=real_incident_id, raw_trigger={"service": "checkout-service"})
 
-    run_incident_workflow(state, checkpointer=checkpointer, thread_id=str(incident_id))
+    run_incident_workflow(
+        state,
+        checkpointer=checkpointer,
+        thread_id=str(real_incident_id),
+        llm_provider=coherent_provider(finding_confidence=0.9),
+    )
 
     compiled = build_graph(checkpointer=checkpointer)
-    config = {"configurable": {"thread_id": str(incident_id)}}
+    config = {"configurable": {"thread_id": str(real_incident_id)}}
     snapshot = compiled.get_state(config)
 
     assert snapshot.values["status"] == WorkflowStatus.COMPLETE
     assert len(snapshot.values["findings"]) == 3
 
 
-def test_checkpoint_history_records_every_workflow_step() -> None:
+def test_checkpoint_history_records_every_workflow_step(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
     checkpointer = new_checkpointer()
-    incident_id = uuid.uuid4()
-    state = IncidentState(incident_id=incident_id, raw_trigger={"service": "checkout-service"})
+    state = IncidentState(incident_id=real_incident_id, raw_trigger={"service": "checkout-service"})
 
-    run_incident_workflow(state, checkpointer=checkpointer, thread_id=str(incident_id))
+    run_incident_workflow(
+        state,
+        checkpointer=checkpointer,
+        thread_id=str(real_incident_id),
+        llm_provider=coherent_provider(finding_confidence=0.9),
+    )
 
     compiled = build_graph(checkpointer=checkpointer)
-    config = {"configurable": {"thread_id": str(incident_id)}}
+    config = {"configurable": {"thread_id": str(real_incident_id)}}
     history = list(compiled.get_state_history(config))
 
     # one checkpoint per superstep (start, triage, 3 branches, aggregation,

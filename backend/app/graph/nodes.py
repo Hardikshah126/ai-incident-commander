@@ -1,11 +1,13 @@
 """Nodes for the incident investigation graph.
 
-`triage` (via `make_triage_node`) is the first real, LLM-backed node
-(Milestone 6) -- see app.agents.triage. Every other node below remains a
-deterministic stub: no LLM calls, no database access, no
-simulated-production-environment access, a pure function of
+`triage` (Milestone 6) and the three investigation branches -- `logs`,
+`metrics`, `deployment` (Milestone 7) -- are real, LLM-backed nodes; see
+app.agents.triage / app.agents.logs_investigation /
+app.agents.metrics_investigation / app.agents.deployment_investigation.
+Every node from `evidence_aggregation` onward remains a deterministic
+stub: no LLM calls, no database access, a pure function of
 `IncidentState` that returns a predictable partial update. Real agent
-reasoning (Milestone 7+) will replace these bodies one at a time without
+reasoning (Milestone 8+) will replace these bodies one at a time without
 changing the graph shape or state contract.
 """
 
@@ -14,6 +16,10 @@ from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
+from app.agents.deployment_investigation import run_deployment_investigation
+from app.agents.finding import Finding, InvestigationOutcome
+from app.agents.logs_investigation import run_logs_investigation
+from app.agents.metrics_investigation import run_metrics_investigation
 from app.agents.triage import run_triage
 from app.graph.state import (
     ActionStub,
@@ -21,7 +27,6 @@ from app.graph.state import (
     BranchName,
     BranchResult,
     BranchStatus,
-    FindingStub,
     HypothesisStub,
     IncidentState,
     ReportStub,
@@ -30,16 +35,24 @@ from app.graph.state import (
 )
 from app.llm.base import LLMProvider
 from app.repositories.agent_execution_repository import AgentExecutionRepository
+from app.repositories.evidence_repository import EvidenceRepository
+from app.repositories.finding_repository import FindingRepository
+from app.spe.base import ScenarioEnvironment
 
 # Tunable constants for the deterministic stub decisions below. Real
 # thresholds (if any survive into real RCA logic) belong to Milestone 8+;
 # these exist only to make the skeleton's control flow exercisable.
 CONFIDENCE_THRESHOLD = 0.7
 MIN_FINDINGS_FOR_AGREEMENT = 3
-STUB_BRANCH_CONFIDENCE = 0.85
 STUB_LOW_CONFIDENCE = 0.4
 
 _BRANCH_ORDER: tuple[BranchName, ...] = ("logs", "metrics", "deployment")
+
+_INVESTIGATION_RUN_FUNCTIONS: dict[BranchName, Callable[..., InvestigationOutcome]] = {
+    "logs": run_logs_investigation,
+    "metrics": run_metrics_investigation,
+    "deployment": run_deployment_investigation,
+}
 
 
 def make_triage_node(
@@ -99,45 +112,79 @@ def make_triage_node(
     return triage_node
 
 
-def _investigation_branch(branch: BranchName, state: IncidentState) -> dict:
-    execution_id = uuid.uuid4()
-    if branch in state.force_branch_failures:
-        result = BranchResult(
-            branch=branch,
-            status=BranchStatus.FAILED,
-            error=f"{branch} investigation tool call failed (stub-forced failure)",
-        )
-    else:
+def make_investigation_node(
+    branch: BranchName,
+    *,
+    llm: LLMProvider,
+    scenario: ScenarioEnvironment,
+    session_factory: Callable[[], Session],
+) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function -- same reasoning as `make_triage_node`:
+    the real investigation nodes need an `LLMProvider`, a `ScenarioEnvironment`,
+    and a DB session, none of which belong in `IncidentState` or a LangGraph
+    node's fixed `(state) -> dict` signature. Shared across all three
+    branches (only `run_fn` differs) since the wiring -- persist the
+    execution, catch the branch's own failure, build a `BranchResult`,
+    never corrupt the other branches -- is identical; each agent's actual
+    reasoning (which tool to call, what prompt to build) lives entirely in
+    its own module in app/agents/.
+    """
+    run_fn = _INVESTIGATION_RUN_FUNCTIONS[branch]
+
+    def node(state: IncidentState) -> dict:
+        if branch in state.force_branch_failures:
+            # Test-only control (IncidentState.force_branch_failures,
+            # ADR-020) -- deliberately checked here, in the graph/node
+            # layer, and never read by app.agents code, so a real agent
+            # implementation never has to know this exists.
+            result = BranchResult(
+                branch=branch,
+                status=BranchStatus.FAILED,
+                error=f"{branch} investigation forced failure for testing",
+            )
+            return {f"{branch}_result": result, "agent_execution_ids": []}
+
+        with session_factory() as session:
+            agent_executions = AgentExecutionRepository(session)
+            evidence_repo = EvidenceRepository(session)
+            findings_repo = FindingRepository(session)
+            try:
+                outcome = run_fn(
+                    incident_id=state.incident_id,
+                    triage_result=state.incident_context,
+                    scenario=scenario,
+                    llm=llm,
+                    agent_executions=agent_executions,
+                    evidence=evidence_repo,
+                    findings=findings_repo,
+                )
+            except Exception as exc:
+                # Broad on purpose -- same documented outer safety net as
+                # make_triage_node: this branch's own failure (LLM,
+                # malformed response, or persistence) must not corrupt the
+                # other two branches or crash the graph.
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                result = BranchResult(branch=branch, status=BranchStatus.FAILED, error=f"{branch}: {exc}")
+                return {f"{branch}_result": result, "agent_execution_ids": []}
+            session.commit()
+
         result = BranchResult(
             branch=branch,
             status=BranchStatus.SUCCEEDED,
-            finding=FindingStub(
-                source=branch,
-                confidence=STUB_BRANCH_CONFIDENCE,
-                summary=f"stub {branch} finding for {state.incident_context.affected_service if state.incident_context else 'unknown-service'}",
-            ),
-            evidence_id=uuid.uuid4(),
+            finding=outcome.finding,
+            finding_id=outcome.finding_id,
+            evidence_ids=outcome.evidence_ids,
         )
-    return {
-        f"{branch}_result": result,
-        "agent_execution_ids": [execution_id],
-    }
+        return {f"{branch}_result": result, "agent_execution_ids": [outcome.execution_id]}
 
-
-def logs_investigation_node(state: IncidentState) -> dict:
-    return _investigation_branch("logs", state)
-
-
-def metrics_investigation_node(state: IncidentState) -> dict:
-    return _investigation_branch("metrics", state)
-
-
-def deployment_investigation_node(state: IncidentState) -> dict:
-    return _investigation_branch("deployment", state)
+    return node
 
 
 def evidence_aggregation_node(state: IncidentState) -> dict:
-    findings: list[FindingStub] = []
+    findings: list[Finding] = []
     evidence_ids: list[uuid.UUID] = []
     errors: list[str] = []
 
@@ -147,8 +194,7 @@ def evidence_aggregation_node(state: IncidentState) -> dict:
         if result.status is BranchStatus.SUCCEEDED:
             if result.finding is not None:
                 findings.append(result.finding)
-            if result.evidence_id is not None:
-                evidence_ids.append(result.evidence_id)
+            evidence_ids.extend(result.evidence_ids)
         else:
             errors.append(f"{result.branch}: {result.error}")
 

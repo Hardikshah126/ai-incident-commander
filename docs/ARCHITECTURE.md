@@ -2,12 +2,12 @@
 
 **Status: partially implemented.** §5 (persistence model, Milestone 2), §8 (Simulated
 Production Environment, Milestone 3), §6 (LLM provider abstraction, Milestone 4), §3
-(agent graph, Milestone 5 — one real node, `triage`, added Milestone 6; the rest are
-stubs), and the Incident Triage row of §4 (Milestone 6) are implemented — see
-`docs/ROADMAP.md` for what's built vs. still target-only. The rest of §4 (Logs/
-Metrics/Deployment/RCA/Verification agent reasoning) remains the *target*
-architecture that Milestone 7+ must converge on. Update this file only when the actual
-architecture changes, per the
+(agent graph, Milestone 5 skeleton — 4 of 12 nodes now real: `triage` since Milestone
+6, the 3 investigation branches since Milestone 7), the Tools boundary (§3, Milestone
+7), and 4 of 7 rows of §4 (Milestone 6–7) are implemented — see `docs/ROADMAP.md` for
+what's built vs. still target-only. The rest of §4 (RCA/Verification agent reasoning,
+Action Planner) remains the *target* architecture that Milestone 8+ must converge on.
+Update this file only when the actual architecture changes, per the
 Session End Protocol in `CLAUDE.md`.
 
 ---
@@ -159,28 +159,31 @@ collected so far, findings so far, hypotheses so far, retry/loop counters (to bo
 disagreement loop), and the current node's structured output. All of this is a Pydantic
 model, not a free-form dict.
 
-### Implementation (Milestone 5 skeleton; Milestone 6 makes `triage` real)
+### Implementation (Milestone 5 skeleton; Milestones 6–7 make 4 of 12 nodes real)
 
 **Nodes** (`app/graph/nodes.py`), matching the diagram above 1:1, plus one loop-support
-node: `triage` (**real** — `app.agents.triage`, Milestone 6; every other node below is
-still a Milestone 5 stub), `logs_investigation` / `metrics_investigation` /
-`deployment_investigation` (structurally parallel — each is its own node with its own
-incoming/outgoing edges, not a loop inside one node), `evidence_aggregation`, `rca`,
-`disagreement_gate`, `prepare_reinvestigation` (increments the iteration counter and
-re-triggers the 3 investigation nodes — the "route back to investigation agents" arrow
-in the diagram), `verification`, `action_planning`, `human_approval`, `final_report`.
+node: `triage` (**real** — `app.agents.triage`, Milestone 6), `logs_investigation` /
+`metrics_investigation` / `deployment_investigation` (**real** —
+`app.agents.logs_investigation` / `metrics_investigation` / `deployment_investigation`,
+Milestone 7; structurally parallel — each is its own node with its own incoming/
+outgoing edges, not a loop inside one node; every other node below is still a
+Milestone 5 stub), `evidence_aggregation`, `rca`, `disagreement_gate`,
+`prepare_reinvestigation` (increments the iteration counter and re-triggers the 3
+investigation nodes — the "route back to investigation agents" arrow in the diagram),
+`verification`, `action_planning`, `human_approval`, `final_report`.
 
 **State** (`IncidentState`, `app/graph/state.py`) is workflow-execution state, not a
-copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. Where §5 already
-has durable tables, the intent is for state to hold `*_ids: list[UUID]` references
-once real agents persist real rows (Milestone 6+); until then, stub sub-models
-(`FindingStub`, `HypothesisStub`, `VerificationResultStub`, `ActionStub`, `ReportStub`)
-stand in, deliberately field-named differently from their DB counterparts (`summary`
-not `finding_text`, `source` not `evidence_source`, ...) so neither is ever mistaken
-for the other. `agent_execution_ids` is the one field with a reducer
-(`Annotated[list[UUID], operator.add]`) — it's the only field genuinely written by
-multiple parallel nodes in the same superstep; every other list field is written by
-exactly one node, so no other reducers are needed.
+copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. `incident_context`
+(`TriageResult`, Milestone 6) and `findings`/`*_result.finding` (`Finding`, Milestone 7)
+now hold real agent output backed by real persisted rows, referenced by id
+(`agent_execution_ids`, `BranchResult.finding_id`, `BranchResult.evidence_ids`).
+`Hypothesis`/`VerificationResult`/`Action`/`Report` stub sub-models remain stand-ins
+until Milestone 8+ makes RCA/Verification/Action-Planning/Human-Approval real,
+deliberately field-named differently from their DB counterparts (`summary` not
+`finding_text`, ...) so neither is ever mistaken for the other. `agent_execution_ids`
+is the one field with a reducer (`Annotated[list[UUID], operator.add]`) — it's the
+only field genuinely written by multiple parallel nodes in the same superstep; every
+other list field is written by exactly one node, so no other reducers are needed.
 
 **Bounded disagreement loop:** `disagreement_gate` is deterministic — disagreement is
 declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
@@ -206,17 +209,21 @@ built-in `InMemorySaver`, process-local only. No Redis (see ADR-020); Redis-back
 checkpointing remains a documented future option in §5's Redis usage list, not
 implemented until a milestone actually needs cross-restart/long-lived resumption.
 
-**Boundaries:** every node except `triage` still imports nothing from `app/db/`,
-`app/repositories/`, `app/llm/`, or `app/spe/`. `triage`'s real implementation lives
-entirely in `app/agents/triage.py` (imports only `LLMProvider` and
-`AgentExecutionRepository` — never a concrete provider, never a `Session`); the one
-place `app/graph/` itself touches infrastructure is `graph.py`'s `build_graph`, which
-wires a real `LLMProvider` (`get_llm_provider()`, Milestone 4) and a DB session
-factory (`SessionLocal`) into `nodes.make_triage_node` at graph-construction time —
-this is the composition root, not a node body containing infrastructure logic. Real
-agents (Milestone 7+) will follow the same pattern: an `app/agents/<name>.py` module
-with no LangGraph import, wired into its node via the same closure-factory approach in
-`build_graph`.
+**Boundaries:** every node except the 4 real ones still imports nothing from
+`app/db/`, `app/repositories/`, `app/llm/`, `app/spe/`, or `app/tools/`. Each real
+agent's implementation lives entirely in its own `app/agents/<name>.py` module (only
+imports `LLMProvider`, the relevant repositories, and — for investigation agents —
+`app/tools/spe_tools.py`; never a concrete provider, never a `Session`, never SPE
+internals). The one place `app/graph/` itself touches infrastructure is `graph.py`'s
+`build_graph`, which wires a real `LLMProvider` (`get_llm_provider()`, Milestone 4), a
+`ScenarioEnvironment` (`NPlusOneScenario()` by default, Milestone 3/ADR-023), and a DB
+session factory (`SessionLocal`) into `nodes.make_triage_node` /
+`nodes.make_investigation_node` at graph-construction time — this is the composition
+root, not a node body containing infrastructure logic. `make_investigation_node` is
+one shared factory parametrized by which agent's run-function to call, since the
+wiring (persist the execution, catch the branch's own failure, build a `BranchResult`)
+is identical across all three investigation branches — only each agent's own module
+decides what tool to call and what prompt to build.
 
 ### Triage Agent (`app/agents/triage.py`, Milestone 6)
 
@@ -246,6 +253,68 @@ row) and degrades the workflow gracefully: `incident_context` stays `None`,
 non-triage failure. The workflow never looks silently successful after a triage
 failure — inspect `state.triage_error`.
 
+### Tools (`app/tools/spe_tools.py`, Milestone 7)
+
+**"Agents reason over evidence. Tools retrieve evidence."** — the boundary is a
+literal module boundary, not just a convention. `query_logs`/`query_metrics`/
+`query_deployments` are typed, input-validated wrapper functions over `app/spe/base.py`'s
+`ScenarioEnvironment` Protocol: they validate the time window (`start <= end`) and the
+requested `limit` (positive, capped at `MAX_RESULT_LIMIT=200`), call only the
+Protocol's public `query_*` methods (never a concrete scenario's internals, e.g.
+`NPlusOneScenario`'s private `_logs`/`_metrics`/`_deployments` lists), and truncate to
+the limit before returning. No LLM import, no agent import, no database import here —
+pure functions, independently unit-tested (`backend/tests/test_spe_tools.py`) against a
+real `NPlusOneScenario`, never mocked.
+
+This is also what keeps a single tool call from becoming "the entire SPE dataset in
+one giant prompt": the Metrics agent (below) queries each of the 5 metrics separately
+with its own limit, then summarizes deterministically before it ever reaches a
+prompt — the LLM never sees a raw multi-hundred-point time series.
+
+### Investigation agents (`app/agents/{logs,metrics,deployment}_investigation.py`, Milestone 7)
+
+All three share one structured output shape (`app/agents/finding.py`) and one flow:
+call the relevant tool(s) above with the incident's service/time window (from
+`TriageResult`, or unfiltered if triage failed/produced nothing usable), persist each
+retrieved item as an `Evidence` row (§5) under a `ToolCall` recording the query
+itself, ask `LLMProvider.generate_structured` to interpret the evidence (never asked
+to self-report which agent it is, and never given a root-cause field to fill in —
+`FindingContent`/`Finding`, ADR-022), then persist a `Finding` linked only to the
+evidence the model validly cited.
+
+- **`FindingContent`** (what the LLM generates): `summary`, `confidence` (0–1),
+  `evidence_refs` (citation labels, see below), `reasoning_summary`. **`Finding`**
+  extends it with `source` ("logs"/"metrics"/"deployment"), filled in by the agent
+  itself after the call, not asked of the model.
+- **Evidence citation, not blind trust (ADR-022):** each agent labels the evidence it
+  shows the model ("E1", "E2", ...) and keeps its own label→`Evidence.id` mapping.
+  After the response returns, only labels present in that mapping become
+  `finding_evidence_links` rows — a label the model invents is silently dropped, never
+  linked, never raises. See
+  `backend/tests/test_*_investigation_agent.py::test_no_fabricated_evidence_is_accepted_for_invalid_citations`.
+- **Logs** (`LOGS_QUERY_LIMIT=20`): one `Evidence` row per retrieved `LogEntry`. Prompt
+  instructs the model to look for error/timeout patterns, temporal escalation, and
+  cite specific entries — not just summarize them.
+- **Metrics** (`METRICS_QUERY_LIMIT_PER_METRIC=30`, queried once per `MetricName`):
+  each series is summarized deterministically (count/first/last/min/max — plain
+  Python, not the LLM, per CLAUDE.md §5) before the prompt is built. One `Evidence`
+  row per metric name *always*, even with zero points found — a fixed, known set of 5
+  series, so "we checked db_query_count here and found nothing" is itself faithful
+  evidence of absence, not a fabricated claim (unlike logs/deployments, which are
+  open-ended event streams where zero matches means zero evidence rows).
+- **Deployment** (`DEPLOYMENTS_QUERY_LIMIT=5`): one `Evidence` row per
+  `DeploymentEvent`. The prompt explicitly forbids claiming a deployment *caused* the
+  incident — only timing, service, commit/version, changed files, and temporal
+  relationship to the incident window.
+
+Persistence and failure handling follow triage's exact pattern: a real
+`AgentExecution` per call (including failed ones), the tool call recorded, and
+`app.graph.nodes.make_investigation_node` (one shared factory, not three copies) as
+the same kind of broad outer safety net — a branch's own failure becomes a
+`BranchResult(status=FAILED, ...)`, never a crashed graph or a corrupted sibling
+branch. `IncidentState.force_branch_failures` (ADR-020) is checked before a real agent
+ever runs, so a test-forced failure never touches the database.
+
 ---
 
 ## 4. Agent responsibilities
@@ -253,9 +322,9 @@ failure — inspect `state.triage_error`.
 | Agent | Type | Input | Output |
 |---|---|---|---|
 | Incident Triage | **LLM — implemented, Milestone 6** | raw incident trigger (dict) | structured `TriageResult` (severity, affected service, summary, suspected impact, investigation plan, time window, confidence, reasoning) — see `app/agents/triage.py` above |
-| Logs Investigation | LLM + tools | `TriageResult` | `Finding[]` from log evidence |
-| Metrics Investigation | LLM + tools | `TriageResult` | `Finding[]` from metrics evidence |
-| Deployment Investigation | LLM + tools | `TriageResult` | `Finding[]` from deploy/change evidence |
+| Logs Investigation | **LLM + tools — implemented, Milestone 7** | `TriageResult` (or none) | structured `Finding` (source="logs") from log evidence — see Investigation agents above |
+| Metrics Investigation | **LLM + tools — implemented, Milestone 7** | `TriageResult` (or none) | structured `Finding` (source="metrics") from metrics evidence |
+| Deployment Investigation | **LLM + tools — implemented, Milestone 7** | `TriageResult` (or none) | structured `Finding` (source="deployment") from deploy/change evidence |
 | Root Cause Analysis | LLM | all `Finding[]` | `Hypothesis[]` with confidence + evidence links |
 | Verification | LLM + tools | leading `Hypothesis` | `VerificationResult` (confirmed/refuted + reasoning) |
 | Action Planner | deterministic | verified root cause | `RecommendedAction[]` with risk level |

@@ -1,23 +1,43 @@
 """Investigation branch failure without corrupting graph state, and
-terminal failure when every branch fails."""
+terminal failure when every branch fails.
+
+`force_branch_failures` (IncidentState, test-only control, ADR-020) is
+checked in the graph/node layer *before* a real agent's run function is
+ever called (app.graph.nodes.make_investigation_node), so a forced branch
+never touches the database -- only branches that are *not* forced attempt
+real persistence and therefore need a real, committed Incident row and a
+coherent provider (see tests/conftest.py) to succeed. When every branch is
+forced, no real persistence happens at all, so a plain random incident_id
+is fine.
+"""
 
 import uuid
+from collections.abc import Callable
 
 from app.graph import IncidentState, WorkflowStatus, run_incident_workflow
 from app.graph.state import BranchStatus
+from app.llm import MockProvider
 
 
-def _new_state(**kwargs: object) -> IncidentState:
-    return IncidentState(incident_id=uuid.uuid4(), raw_trigger={"service": "checkout-service"}, **kwargs)
+def _new_state(incident_id: uuid.UUID | None = None, **kwargs: object) -> IncidentState:
+    return IncidentState(
+        incident_id=incident_id or uuid.uuid4(), raw_trigger={"service": "checkout-service"}, **kwargs
+    )
 
 
-def test_single_branch_failure_does_not_corrupt_state_or_halt_the_graph() -> None:
-    result = run_incident_workflow(_new_state(force_branch_failures=["logs"]))
+def test_single_branch_failure_does_not_corrupt_state_or_halt_the_graph(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
+    result = run_incident_workflow(
+        _new_state(real_incident_id, force_branch_failures=["logs"]),
+        llm_provider=coherent_provider(finding_confidence=0.9),
+    )
 
     assert result.logs_result.status is BranchStatus.FAILED
     assert result.logs_result.finding is None
     assert result.logs_result.error is not None
-    # the other two branches are entirely unaffected
+    # the other two branches are entirely unaffected -- both real, both
+    # persisted successfully
     assert result.metrics_result.status is BranchStatus.SUCCEEDED
     assert result.deployment_result.status is BranchStatus.SUCCEEDED
     # graph still reaches a real terminal state, not an exception
@@ -25,8 +45,13 @@ def test_single_branch_failure_does_not_corrupt_state_or_halt_the_graph() -> Non
     assert result.final_report is not None
 
 
-def test_two_branch_failures_still_continues_with_partial_evidence() -> None:
-    result = run_incident_workflow(_new_state(force_branch_failures=["logs", "metrics"]))
+def test_two_branch_failures_still_continues_with_partial_evidence(
+    real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
+) -> None:
+    result = run_incident_workflow(
+        _new_state(real_incident_id, force_branch_failures=["logs", "metrics"]),
+        llm_provider=coherent_provider(finding_confidence=0.9),
+    )
 
     assert len(result.findings) == 1
     assert result.findings[0].source == "deployment"
@@ -35,9 +60,9 @@ def test_two_branch_failures_still_continues_with_partial_evidence() -> None:
 
 
 def test_all_branches_failing_is_a_terminal_failure() -> None:
-    result = run_incident_workflow(
-        _new_state(force_branch_failures=["logs", "metrics", "deployment"])
-    )
+    # every branch is forced -> none ever calls a real agent or touches
+    # the database, so no real Incident row is needed here
+    result = run_incident_workflow(_new_state(force_branch_failures=["logs", "metrics", "deployment"]))
 
     assert result.status is WorkflowStatus.FAILED
     assert result.findings == []

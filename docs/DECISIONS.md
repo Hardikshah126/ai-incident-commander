@@ -376,3 +376,63 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   future milestone finds it needs to *query* agent results directly (not just via a
   join) at real scale, that is a new decision, not an incremental extension of this
   one.
+
+## ADR-022: Evidence citation uses agent-controlled labels, validated server-side -- never LLM-provided UUIDs
+- **Date:** 2026-08-17 (Milestone 7)
+- **Context:** The three investigation agents need to link their `Finding` to the
+  specific `Evidence` rows that support it (`finding_evidence_links`, §5). The LLM
+  can't know a real `Evidence` UUID in advance (evidence is persisted *before* the LLM
+  call, but its IDs are never shown to the model) -- something has to bridge "what the
+  model says it used" and "what's actually in the database," without ever trusting
+  the model to produce a real, valid identifier.
+- **Alternatives considered:**
+  - Link *all* retrieved evidence to the finding unconditionally, with no citation
+    step -- rejected: doesn't let a finding indicate *which* evidence specifically
+    supports it (a log agent might retrieve 20 entries but only 3 are actually
+    relevant), and doesn't exercise or prove out any "don't trust the model" defense
+    at all.
+  - Show the model real `Evidence` UUIDs and ask it to echo them back -- rejected:
+    trains/invites exactly the failure mode CLAUDE.md's evidence-over-assertions
+    principle and this milestone's "do not fabricate... citations" requirement warn
+    against -- a model that hallucinates a syntactically-valid-looking UUID would
+    silently create a link to the *wrong* evidence, or crash on a foreign-key
+    violation for a nonexistent one, with no defense against either.
+- **Rationale:** Each agent (`app/agents/{logs,metrics,deployment}_investigation.py`)
+  assigns short labels ("E1", "E2", ...) to the evidence it shows the model in the
+  prompt, keeps its own label→UUID mapping, and asks the model to cite labels in
+  `FindingContent.evidence_refs`. After the response comes back, only labels that
+  exist in the agent's own mapping are turned into `finding_evidence_links` rows --
+  any label the model invents (or a citation of something never shown to it) is
+  silently dropped, never linked, never raises. See
+  `backend/tests/test_*_investigation_agent.py::test_no_fabricated_evidence_is_accepted_for_invalid_citations`.
+- **Consequences:** A finding's linked evidence is always a subset of what was
+  actually retrieved from the real SPE for that call -- 100% traceable, 0% fabricable,
+  by construction rather than by hoping the model behaves. `Finding`/`FindingContent`
+  (`app/agents/finding.py`) are shared across all three investigation agents (their
+  output shape is identical) with `source` filled in by the agent itself, not asked of
+  the model -- the model can't misreport its own agent's identity because it's never
+  asked to.
+
+## ADR-023: One scenario instance per graph build; incident-to-scenario mapping is out of scope
+- **Date:** 2026-08-17 (Milestone 7)
+- **Context:** Investigation agents need a `ScenarioEnvironment` (§8) to query. All
+  three branches investigating the *same* incident must query the *same* scenario
+  instance (otherwise "logs" and "metrics" could end up reasoning about two different
+  fake incidents). `build_graph`/`run_incident_workflow` needed a concrete way to
+  supply one.
+- **Alternatives considered:** Deriving which scenario/seed to use from the incident's
+  `raw_trigger` or some other per-incident field -- rejected for now: nothing in the
+  architecture yet maps an `Incident` row to "which SPE scenario generated the data
+  it's supposedly about." Only one scenario (`NPlusOneScenario`) exists (Milestone 3);
+  designing a mapping mechanism for a hypothetical second scenario now would be
+  speculative.
+- **Rationale:** `build_graph(scenario=...)` accepts a `ScenarioEnvironment`, closed
+  over identically by all three investigation node factories, defaulting to a fresh
+  default-seed `NPlusOneScenario()` if not supplied -- mirroring the existing
+  `llm_provider` parameter's pattern exactly (`ADR` precedent: Milestone 4/6).
+- **Consequences:** Every incident investigated through one `build_graph()` call
+  queries the same scenario instance, which is correct for this project's demo
+  purposes (one scenario is active "in production" at a time) but does not yet support
+  "incident A is about scenario X, incident B is about scenario Y" in a single running
+  system. If/when Milestone 14 (remaining scenarios) needs that, mapping an incident to
+  its scenario is a new decision, not an incremental extension of this one.

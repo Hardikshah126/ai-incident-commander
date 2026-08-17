@@ -384,16 +384,16 @@ one real call, never in the default `pytest` run.
 
 `backend/app/graph/` — see `docs/ARCHITECTURE.md` §3 for the full graph shape, state
 schema, loop-bound semantics, and checkpointing approach. No Gemini/network required
-(the `triage` node uses `MockProvider` by default via `get_llm_provider()`), but as of
-Milestone 6, running the graph **does** need Postgres up (`docker compose up -d
-postgres`) — `triage` is a real agent that persists an `AgentExecution` row per call.
-If Postgres is unreachable or `incident_id` doesn't reference a real `Incident` row,
-`triage` degrades gracefully (`state.triage_error` is set, `incident_context` stays
-`None`, the rest of the graph still runs on the stub investigation branches) rather
-than crashing — see `docs/ARCHITECTURE.md` §3's Triage Agent subsection — but a
-meaningful run needs a real `Incident` row first (see below).
+by default (every real node uses `MockProvider` by default via `get_llm_provider()`),
+but running the graph **does** need Postgres up (`docker compose up -d postgres`) --
+as of Milestone 7, `triage` *and all three investigation branches* are real agents
+that each persist an `AgentExecution` row per call. If Postgres is unreachable or
+`incident_id` doesn't reference a real `Incident` row, each real node degrades
+gracefully instead of crashing (`triage_error`/`BranchResult(status=FAILED)`
+respectively — see `docs/ARCHITECTURE.md` §3) — but a *meaningful* run needs a real
+`Incident` row first (see below).
 
-Run all the graph tests (Postgres required as of Milestone 6):
+Run all the graph tests (Postgres required):
 
 ```powershell
 .venv\Scripts\Activate.ps1
@@ -401,21 +401,57 @@ cd backend
 pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py tests/test_graph_triage_integration.py -v
 ```
 
-Manually run the graph against a real incident and inspect the result:
+Manually run the graph against a real incident and inspect the result. Use
+`candidate-search-service` (the only service the N+1 scenario, Milestone 3, has real
+data for) to see real evidence retrieved rather than empty branches:
 
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'checkout-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'checkout-service'})); print(r.status); print(r.incident_context); print(r.final_report.summary)"
+python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'candidate-search-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'candidate-search-service'})); print(r.status); print(r.incident_context); [print(b, getattr(r, f'{b}_result').finding, len(getattr(r, f'{b}_result').evidence_ids)) for b in ('logs','metrics','deployment')]; print(r.final_report.summary)"
 ```
 
 Force specific routing paths via the test-only control fields on `IncidentState`
 (`app/graph/state.py` — real agents will never read these, they exist only because no
-real investigation/RCA/verification agent produces real confidence/failures yet):
+real RCA/verification agent produces real confidence/failures yet):
 
 ```python
 IncidentState(incident_id=..., raw_trigger={...}, force_branch_failures=["deployment"])
 IncidentState(incident_id=..., raw_trigger={...}, force_low_confidence_until_iteration=1)
+```
+
+### Investigation agents and SPE tools (Milestone 7)
+
+`backend/app/tools/spe_tools.py` — typed, validated, limited wrappers over the SPE's
+`ScenarioEnvironment` (§8); `backend/app/agents/{logs,metrics,deployment}_investigation.py`
+— see `docs/ARCHITECTURE.md` §3 "Investigation agents" for the full design (shared
+`Finding` schema, evidence-citation-label validation, per-agent tool/prompt design).
+
+Run just the per-agent unit tests (real Postgres + the real SPE, `MockProvider` for
+the LLM boundary only — no mocking the database or the SPE):
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_spe_tools.py tests/test_logs_investigation_agent.py tests/test_metrics_investigation_agent.py tests/test_deployment_investigation_agent.py -v
+```
+
+**Testing a full, coherent multi-agent run:** generic `MockProvider` auto-fill
+produces random-but-valid values with no guarantee of a matching service name or of
+confidence landing above/below a threshold — fine for one call in isolation, useless
+for a graph-level test that needs the *whole run* (triage + 3 investigation agents,
+4 separate LLM calls) to reliably reach a specific path. `tests/conftest.py`'s
+`coherent_provider` fixture returns a `MockProvider` subclass that recognizes which
+schema each call asks for (`TriageResult` vs. `FindingContent`) and returns
+internally-consistent, realistic data for each — use it (with the `real_incident_id`
+fixture) for any new graph-level test that needs branches to reliably succeed:
+
+```python
+def test_something(real_incident_id, coherent_provider):
+    result = run_incident_workflow(
+        IncidentState(incident_id=real_incident_id, raw_trigger={"service": "..."}),
+        llm_provider=coherent_provider(finding_confidence=0.9),
+    )
 ```
 
 ---

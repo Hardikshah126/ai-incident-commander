@@ -18,7 +18,7 @@ import random
 import types
 import typing
 from datetime import date, datetime
-from typing import Union, get_args, get_origin
+from typing import Literal, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
@@ -117,6 +117,10 @@ def _fill_value(annotation: object, rng: random.Random) -> object:
     if origin in (list, typing.List):
         (item_type,) = get_args(annotation) or (str,)
         return [_fill_value(item_type, rng) for _ in range(2)]
+
+    if origin is Literal:
+        options = get_args(annotation)
+        return options[rng.randrange(len(options))]
 
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
         members = list(annotation)

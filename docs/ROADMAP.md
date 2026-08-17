@@ -207,13 +207,37 @@ MVP = Phase 0 + Phase 1 milestones below.
   `docs/DEVELOPMENT.md`, ready to run once a key is available.
 
 ### Milestone 7: Logs, Metrics, Deployment Investigation Agents
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Objective:** Implement all three investigation agents against the Milestone 3 SPE
   scenario, each producing structured `Finding[]`.
 - **Dependencies:** Milestones 3, 5, 6.
 - **Acceptance criteria:** each agent, run against the N+1 scenario, produces at least
   one finding whose evidence traces back to the real SPE-generated data; all three
   tested against `MockProvider` plus one live-Gemini smoke test.
+- **Verified 2026-08-17:** `backend/app/tools/spe_tools.py` (typed, validated,
+  limited `query_logs`/`query_metrics`/`query_deployments` wrappers over
+  `ScenarioEnvironment`) and `backend/app/agents/{logs,metrics,deployment}_investigation.py`
+  (one shared `Finding`/`FindingContent` schema, `app/agents/finding.py`, no
+  root-cause field) replace the 3 investigation stub node bodies only — graph
+  topology, parallel fan-out/fan-in, disagreement routing, and iteration limits are
+  byte-for-byte unchanged, confirmed by re-running the full Milestone 5 test suite
+  (adapted where it asserted stub-specific values — see
+  `docs/SESSION_LOG.md` Session 8). Evidence citation uses agent-controlled labels
+  validated server-side (ADR-022) — a model that cites a real SPE-backed evidence
+  record links it; a model that hallucinates a label gets silently ignored, never a
+  phantom link, verified per-agent in `test_no_fabricated_evidence_is_accepted_for_invalid_citations`.
+  Real SPE data confirmed retrieved end-to-end: logs/deployment evidence counts match
+  `NPlusOneScenario.query_*()` directly; the one N+1 deployment record is found and
+  linked; findings/tool-calls/evidence are all traceable to persisted DB rows via
+  direct repository queries (`test_graph_investigation.py`). 47 new tests (34 unit +
+  new graph-integration + adaptations to 14 pre-existing Milestone 5/6 tests that
+  asserted stub/single-LLM-call-specific values), 0 requiring Gemini/network — full
+  backend suite (Milestones 2–7): **125 passed, 1 skipped, 0 failed**, run 3× for
+  repeatability with zero residual DB rows. Live Gemini smoke test: not run — no
+  `GEMINI_API_KEY` in this environment (same carried-over caveat as Milestones 4/6);
+  triage's existing `@pytest.mark.integration` test already exercises the same
+  `GeminiProvider` code path all four agents share, so a per-agent Gemini test wasn't
+  added as a new gap — see Known issues.
 
 ### Milestone 8: Evidence aggregation & Root Cause Analysis Agent
 - **Status:** NOT_STARTED

@@ -473,3 +473,141 @@ still uncommitted per explicit instruction not to commit yet.
 Same as Session 2: await explicit instruction to begin **Milestone 3: Simulated
 Production Environment — scenario 1 (N+1 query)**, or to commit the current Milestone
 2 work first. Do not start Milestone 3 unprompted.
+
+*(Note: this became stale later the same day — commit `23ee188` committed Milestone
+2's work before Session 4 below began. Session log entries are append-only and not
+retroactively corrected.)*
+
+---
+
+## Session 4
+
+**Date:** 2026-08-17
+
+### Objective
+Implement Milestone 3 (Simulated Production Environment, scenario 1: N+1 database
+query regression) exactly as scoped: a deterministic in-memory scenario generator,
+`query_logs`/`query_metrics`/`query_deployments` interfaces, and tests proving
+determinism and internal correlation. No agents, no LangGraph, no LLM calls, no
+frontend, no new infrastructure.
+
+### Completed
+- Designed and implemented `backend/app/spe/` (Simulated Production Environment):
+  - `models.py`: frozen Pydantic models `LogEntry`, `MetricPoint`, `DeploymentEvent`
+    plus `LogLevel`/`MetricName` enums. Frozen so evidence returned to callers can't be
+    accidentally mutated.
+  - `base.py`: `ScenarioEnvironment` — a `Protocol` defining
+    `query_logs`/`query_metrics`/`query_deployments`/`reset`, so later scenarios
+    (Milestone 14) share the same shape without agents needing to know which scenario
+    is active.
+  - `n_plus_one.py`: `NPlusOneScenario` — the scenario generator and query
+    implementation, seeded (`random.Random`), in-memory only, fixed generation order
+    (deployment → metrics → logs) for full reproducibility.
+  - `__main__.py`: `python -m app.spe` manual inspection entry point.
+- Scenario design (service: `candidate-search-service`; full detail in
+  `docs/ARCHITECTURE.md` §8):
+  - Timeline: T0 (baseline) → T1 = T0+30min (deployment) → T2 = T1+2min (latency
+    onset) → T3 = T1+5min (DB connection onset) → T4 = T1+10min (error onset) → end =
+    T0+60min (degraded plateau).
+  - 5 metrics (`request_count`, `error_rate`, `latency_p99_ms`,
+    `db_connection_utilization_pct`, `db_query_count`) emitted every minute, each
+    ramping baseline→degraded over a *different* staggered window matching the causal
+    order above — the staggering itself is evidence an investigating agent has to
+    notice.
+  - Logs emitted every ~8–22s (jittered): `INFO` throughout, with query-count/duration
+    metadata already climbing before any level escalation; `WARN` ("connection pool
+    utilization high") appearing with rising probability between T3 and T4; `ERROR`
+    (`QueryTimeoutError`/`ConnectionPoolExhaustedError`) dominating after T4.
+  - One `DeploymentEvent` at T1 describing a plausible feature change (per-candidate
+    skill match scoring) without naming a diagnosis.
+- Wrote 21 new pytest tests across 4 files (no database — pure in-memory), matching
+  the 8 testing requirements in the task 1:1:
+  - `test_spe_generation.py`: generation sanity, same-seed determinism, different-seed
+    variation, reset-reproducibility (same seed) and reset-variation (new seed).
+  - `test_spe_metrics_correlation.py`: baseline-vs-degraded magnitude for all 5
+    metrics, deployment-precedes-all-onsets ordering, query-count ramp starting before
+    latency ramp, one-minute metric spacing.
+  - `test_spe_logs_correlation.py`: no WARN/ERROR before DB-saturation onset, ERROR
+    logs confined to after error onset, WARN logs appear in the T3–T4 window, all
+    timestamps within the scenario window, and an explicit scan asserting none of
+    "n+1"/"n plus one"/"n_plus_one"/"root cause"/"bug" appears anywhere in generated
+    text while the necessary correlatable evidence (per-candidate DB lookups in the
+    deployment + climbing query-count in error-log metadata + connection-exhaustion
+    error messages) is present.
+  - `test_spe_queries.py`: filtering by service, time range, level, trace_id
+    (logs), metric_name (metrics), and service/time range (deployments).
+- Ran the full backend suite (Milestone 2's 12 Postgres tests + these 21): **33
+  passed, 0 failed.**
+- Manually ran `python -m app.spe` and inspected the output: deployment record,
+  baseline INFO logs (db_query_count=3, duration_ms~120-215), degraded ERROR logs
+  (QueryTimeoutError, db_query_count 53-61, wait_ms ~5.8s), and metric summary
+  (request_count 122→151, error_rate 0.2%→24.9%, latency 210ms→2271ms, db connection
+  utilization 20%→95.7%, db_query_count 338→8203/min) — confirmed realistic and
+  correlated by eye, not just by assertion.
+- One test-design bug found and fixed during development (not a generator bug): an
+  early draft of the baseline-vs-degraded test sampled the degraded window starting
+  exactly *at* `error_onset_time`, which is the instant the error-rate ramp begins
+  (not yet risen) — metrics don't jump instantaneously, matching the task's own
+  framing of T4 as an "onset," not a plateau. Fixed by sampling 2 minutes after onset
+  instead; no change to the generator itself.
+
+### Files changed
+- `backend/app/spe/__init__.py`, `base.py`, `models.py`, `n_plus_one.py`, `__main__.py`
+  (new)
+- `backend/tests/test_spe_generation.py`, `test_spe_metrics_correlation.py`,
+  `test_spe_logs_correlation.py`, `test_spe_queries.py` (new)
+- `docs/ARCHITECTURE.md` (new §8; §1 and top status line updated)
+- `docs/DECISIONS.md` (ADR-018 appended)
+- `docs/ROADMAP.md` (Milestone 3 marked COMPLETE with dated verification note)
+- `docs/DEVELOPMENT.md` (new "Simulated Production Environment" section; top status
+  line updated)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/`:
+- SPE tests alone (no DB needed): 21 passed, 0 failed.
+- Full suite (Postgres container running, Milestone 2 + 3 combined): **33 passed, 0
+  failed.**
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-018 (SPE data generated in memory, never persisted — full rationale and
+alternatives considered in `docs/DECISIONS.md`).
+
+### Problems discovered
+- The one test-boundary issue described above (sampling exactly at an onset instant
+  instead of the plateau) — caught immediately by the test run, fixed before this
+  report, not a defect in committed-worthy code at any point.
+
+### Known issues
+- The SPE is in-process/in-memory only (by design, ADR-018) — it cannot currently be
+  queried from outside the Python process (e.g., no HTTP endpoint exposing it). Not
+  needed until agents (Milestone 6+) or a demo UI want to show raw "production" data;
+  revisit then if that turns out to be wanted.
+- Only one scenario (N+1 query) exists. The other four scenarios named in the project
+  brief (memory leak, external API slowdown, bad config, slow query) are Milestone 14,
+  Phase 2 — not started, `ScenarioEnvironment` is designed to make adding them
+  straightforward but that's unverified until one is actually built.
+- Carried over, untouched: the native-Windows-Postgres port-5432 conflict workaround
+  (Session 2) and the Next.js `npm audit` items (Session 1) — neither relevant to this
+  milestone's code.
+
+### Current project state
+Milestones 0–3 complete per `docs/ROADMAP.md`. Repo has one commit (`23ee188` as of
+this session's start, containing Milestones 0–2's work — see the stale-note above).
+This session's Milestone 3 work (`backend/app/spe/` + 4 test files + doc updates) is
+**uncommitted**, per no explicit instruction to commit yet. No agents, LangGraph,
+LLM integration, or frontend functionality exist. The backend still only exposes
+`GET /health` over HTTP; the SPE and persistence layer are both only reachable from
+Python code/tests, not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding. Two independent next steps are
+available and neither should be started unprompted: (a) commit the current Milestone
+3 work (review diff, confirm no secrets/generated files staged, conventional commit
+message), and/or (b) begin **Milestone 4: LLM provider abstraction**
+(`docs/ROADMAP.md`, Phase 0) — `LLMProvider` interface with a Gemini implementation
+and a deterministic `MockProvider`, per `docs/ARCHITECTURE.md` §6. Do not start
+Milestone 4, or any other milestone, unprompted.

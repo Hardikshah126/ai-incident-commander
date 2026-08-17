@@ -1,11 +1,12 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestones 1–2 complete.** A Docker Compose stack (Postgres with pgvector,
+**Status: Milestones 1–3 complete.** A Docker Compose stack (Postgres with pgvector,
 Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
-build and run end to end. The backend now has a full data model, Alembic migrations,
-and a repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
-integration tests. No agents, LangGraph orchestration, or SPE exist yet — see
-`docs/ROADMAP.md` for what Milestone 3 onward adds.
+build and run end to end. The backend has a full data model, Alembic migrations, and a
+repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
+integration tests, plus a deterministic, in-memory Simulated Production Environment
+(§8) for the N+1-query scenario. No agents or LangGraph orchestration exist yet — see
+`docs/ROADMAP.md` for what Milestone 4 onward adds.
 
 ---
 
@@ -256,6 +257,44 @@ with SessionLocal() as session:
     repo = IncidentRepository(session)
     incident = repo.create(title="...", raw_trigger={...})
     session.commit()
+```
+
+---
+
+## Simulated Production Environment (SPE)
+
+`backend/app/spe/` generates the N+1 scenario entirely in memory — no database, no
+Docker Compose service needed. See `docs/ARCHITECTURE.md` §8 for the scenario timeline
+and design.
+
+Inspect the generated data manually (from `backend/`, venv active):
+
+```powershell
+python -m app.spe
+```
+
+Prints the deployment record, a few sample log lines from each phase of the timeline,
+and baseline-vs-degraded metric values.
+
+There is no separate "reset" command — the scenario is never persisted, so there is
+nothing to clean up. To regenerate, either construct a new instance or call
+`.reset(seed=...)` on an existing one:
+
+```python
+from app.spe.n_plus_one import NPlusOneScenario
+
+scenario = NPlusOneScenario()        # default seed (42), deterministic
+scenario = NPlusOneScenario(seed=7)  # a specific seed, still deterministic
+scenario.reset()                     # regenerate with the same seed (identical data)
+scenario.reset(seed=99)              # regenerate with a new seed (different data)
+```
+
+Run just the SPE tests:
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_spe_generation.py tests/test_spe_metrics_correlation.py tests/test_spe_logs_correlation.py tests/test_spe_queries.py -v
 ```
 
 ---

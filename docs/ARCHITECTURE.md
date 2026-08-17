@@ -1,10 +1,11 @@
 # ARCHITECTURE.md — AI Incident Commander
 
-**Status: partially implemented.** §5 (persistence model) is implemented as of
-Milestone 2 — see `docs/ROADMAP.md` for what's built vs. still target-only. The rest of
-this document (SPE, agent graph, LLM provider abstraction) remains the *target*
-architecture that later milestones must converge on. Update this file only when the
-actual architecture changes, per the Session End Protocol in `CLAUDE.md`.
+**Status: partially implemented.** §5 (persistence model, Milestone 2) and §8
+(Simulated Production Environment, Milestone 3) are implemented — see
+`docs/ROADMAP.md` for what's built vs. still target-only. The rest of this document
+(agent graph, LLM provider abstraction) remains the *target* architecture that later
+milestones must converge on. Update this file only when the actual architecture
+changes, per the Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -17,6 +18,7 @@ other, because two of them both involve "logs/metrics/observability":
    correlated logs, metrics, deployment events, and (optionally) traces for a fake
    incident (e.g. an N+1 query, a memory leak). This is the *data the agents
    investigate*. It is not real infrastructure and does not run real workloads.
+   Implemented at Milestone 3 — see §8.
 2. **The Incident Commander application** — the FastAPI backend, LangGraph agent
    orchestration, Postgres/Redis persistence, and Next.js frontend that investigates
    incidents produced by the SPE.
@@ -241,3 +243,71 @@ adapter behind this interface.
 - Frontend is a demo/operational console, not a multi-tenant product — no
   multi-tenancy, billing, or org/user management is in scope unless explicitly added
   via a recorded decision.
+
+---
+
+## 8. Simulated Production Environment (SPE)
+
+**Status: implemented at Milestone 3** (`backend/app/spe/`) — one scenario (N+1
+database query regression). Pure in-memory generation, never persisted (ADR-018);
+independent of every other part of this document — no LLM calls, no LangGraph, no
+Postgres/Redis involvement.
+
+### Contract (`app/spe/base.py`)
+
+`ScenarioEnvironment` is a `Protocol` every scenario generator implements:
+`query_logs(...)`, `query_metrics(...)`, `query_deployments(...)` (each with keyword
+filters for `service`, a `start`/`end` time range, plus a type-specific filter —
+`level`/`trace_id` for logs, `metric_name` for metrics), and `reset(seed=None)`. This
+is the exact shape future investigation agents (Milestone 6+) will call as tools —
+agents call this interface, never raw data structures directly. Later scenarios
+(Milestone 14: memory leak, external API slowdown, bad config, slow query) implement
+the same Protocol.
+
+### Scenario 1: N+1 database query regression (`app/spe/n_plus_one.py`)
+
+Service: `candidate-search-service`. Deterministic and seedable — a single seeded
+`random.Random` instance drives every random choice, consumed in a fixed order
+(deployment → metrics → logs), so `NPlusOneScenario(seed=S)` always produces identical
+data for a given `S`.
+
+Timeline (offsets from `start_time`, all configurable via constants in
+`n_plus_one.py`):
+
+| Point | Offset | What happens |
+|---|---|---|
+| T0 | `start_time` | Baseline traffic — nothing unusual |
+| T1 | T0 + 30 min | Deployment: candidate search ranking now fetches per-candidate skill match details |
+| T2 | T1 + 2 min | p99 latency begins climbing |
+| T3 | T1 + 5 min | DB connection pool utilization begins climbing |
+| T4 | T1 + 10 min | Connection pool exhausted; timeouts/errors spike |
+| end | T0 + 60 min | Degraded state persists through the end of the window (no auto-recovery — that's a later milestone's concern) |
+
+Five metrics (`MetricName`) are emitted every minute across the full window:
+`request_count`, `error_rate`, `latency_p99_ms`, `db_connection_utilization_pct`,
+`db_query_count`. Each ramps from a baseline value to a degraded-plateau value over a
+different window, staged to match the causal order above (query-count ramp starts at
+T1, right after deploy; latency ramp starts at T2; DB-utilization ramp starts at T3;
+error-rate spikes at T4) — an investigating agent has to notice this staggering to
+reconstruct the causal chain, not just that "everything got worse."
+
+Logs are emitted roughly every 8–22 seconds (jittered, one entry per simulated
+request). Before T3 they're all `INFO` with query-count/duration metadata already
+climbing (the earliest, quietest evidence). `WARN` ("connection pool utilization
+high") starts appearing with increasing probability between T3 and T4. `ERROR`
+(`QueryTimeoutError` / `ConnectionPoolExhaustedError`) dominates after T4.
+
+The single `DeploymentEvent` (at T1) describes a plausible feature change — "per-candidate
+skill match scoring... fetches detailed skill breakdown for each candidate" — and
+never states a diagnosis. Nothing generated anywhere (deployment record, log messages,
+error types) contains the literal terms "N+1," "root cause," or "bug" —
+`backend/tests/test_spe_logs_correlation.py::test_evidence_supports_n_plus_one_hypothesis_without_stating_it`
+enforces this. The hypothesis has to be *reconstructed* by correlating the deployment's
+description (per-candidate DB lookups) against the query-count/latency/connection/error
+cascade it precedes.
+
+### Manual inspection
+
+`python -m app.spe` (from `backend/`, venv active) generates the default scenario and
+prints the deployment record, sample logs from each phase, and baseline-vs-degraded
+metric values — see `docs/DEVELOPMENT.md`.

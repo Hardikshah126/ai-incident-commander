@@ -246,3 +246,32 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   their local `.env`'s `POSTGRES_PORT` (host-side) without touching
   `docker-compose.yml` or breaking the backend container. Documented as a
   troubleshooting scenario in `docs/DEVELOPMENT.md`.
+
+## ADR-018: The Simulated Production Environment is generated in memory, never persisted
+- **Date:** 2026-08-17 (Milestone 3)
+- **Context:** Milestone 3 needed to decide where generated scenario data (logs,
+  metrics, deployment events) lives. `docs/ARCHITECTURE.md` §1 already establishes the
+  SPE as "not real infrastructure... the data the agents investigate," and the
+  milestone's own instructions were explicit that if the SPE were stored in Postgres
+  it must stay clearly separated from incident-investigation state and must not become
+  a second application database.
+- **Alternatives considered:** Postgres tables for SPE data, either in the same
+  database as incident state (rejected outright — the instructions explicitly
+  prohibit this) or in a separate schema/database (rejected — adds a real
+  infrastructure/migration surface, a second thing to seed and reset, for data that is
+  cheap and fast to regenerate deterministically from a seed every time it's needed;
+  contradicts "do not introduce a new database system just for simulated data").
+- **Rationale:** `NPlusOneScenario` generates all data as plain (frozen) Pydantic
+  models held in memory, from a single seeded `random.Random` instance, in a fixed
+  generation order. This is the strongest possible separation from incident
+  investigation state — not just a different table or schema, but a different system
+  entirely, sharing no code path with `app/db/` or `app/repositories/`. "Reset" is
+  trivial and always correct: there is no persisted state to clean up, so
+  `scenario.reset()` just regenerates from scratch.
+- **Consequences:** SPE data does not survive process restart and is never queried via
+  SQL — only through the `query_logs`/`query_metrics`/`query_deployments` Python
+  interface (`app/spe/base.py`'s `ScenarioEnvironment` protocol), which is exactly the
+  boundary future agents (Milestone 6+) will call as tools. If a later milestone needs
+  the SPE to be queryable from outside the Python process (e.g., a demo UI showing raw
+  "production" data), that requires a new decision — the current design assumes
+  in-process use only.

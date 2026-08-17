@@ -89,7 +89,7 @@ MVP = Phase 0 + Phase 1 milestones below.
   network, independent of any host-side port remapping — see ADR-017).
 
 ### Milestone 3: Simulated Production Environment — scenario 1 (N+1 query)
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Objective:** A scenario generator producing correlated, internally-consistent logs,
   metrics, and deployment events for a single N+1-query incident.
 - **Scope:** SPE module with a tool-call-style internal API (`query_logs`,
@@ -98,6 +98,20 @@ MVP = Phase 0 + Phase 1 milestones below.
 - **Acceptance criteria:** given a scenario seed, output is deterministic and
   reproducible; a human reviewing the generated logs/metrics/deploy data can identify
   the injected root cause without being told what it is.
+- **Verified 2026-08-17:** `backend/app/spe/` — `NPlusOneScenario` (in-memory, ADR-018)
+  generates 1 deployment, ~305 metric points (5 metrics × 61 one-minute samples), and
+  ~240 log entries per default run. `ScenarioEnvironment` Protocol
+  (`query_logs`/`query_metrics`/`query_deployments`/`reset`) implemented, forward
+  compatible with later scenarios. 21 new pytest tests, all passing, no database
+  involved: generation sanity, same-seed determinism, different-seed variation,
+  reset-reproducibility, baseline-vs-degraded metric magnitude, deployment/metric-onset
+  timestamp ordering, log-level timestamp confinement, query filtering (service, time
+  range, level, metric_name, trace_id), and an explicit check that no generated text
+  anywhere contains "N+1"/"root cause"/"bug" while the evidence (per-candidate DB
+  lookups in the deployment description + climbing query-count/connection-exhaustion
+  evidence in logs) is still sufficient to support the hypothesis. Full backend suite
+  (Milestone 2 + 3): 33 passed, 0 failed. Manually ran `python -m app.spe` and
+  eyeballed output — see `docs/ARCHITECTURE.md` §8 for the full timeline/design.
 
 ### Milestone 4: LLM provider abstraction
 - **Status:** NOT_STARTED

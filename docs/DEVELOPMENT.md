@@ -1,9 +1,11 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestone 1 complete.** A Docker Compose stack (Postgres, Redis, a FastAPI
-backend skeleton, a Next.js frontend skeleton) exists and has been verified to build
-and run end to end. No application logic exists yet — see `docs/ROADMAP.md` for what
-Milestone 2 onward adds.
+**Status: Milestones 1–2 complete.** A Docker Compose stack (Postgres with pgvector,
+Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
+build and run end to end. The backend now has a full data model, Alembic migrations,
+and a repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
+integration tests. No agents, LangGraph orchestration, or SPE exist yet — see
+`docs/ROADMAP.md` for what Milestone 3 onward adds.
 
 ---
 
@@ -103,6 +105,20 @@ Copy-Item .env.example .env
 
 `GEMINI_API_KEY` is not required until Milestone 4 and can be left blank for now.
 
+`POSTGRES_HOST`/`POSTGRES_PORT` in `.env` control two *different* things depending on
+context (see `docs/DECISIONS.md` ADR-017):
+- For docker-compose.yml's `postgres` service, `POSTGRES_PORT` sets the **host-published**
+  port (the `ports:` mapping) — change this if something else on your machine already
+  uses 5432 (see Troubleshooting below).
+- For the backend **container**, docker-compose.yml hardcodes `POSTGRES_HOST=postgres`
+  and `POSTGRES_PORT=5432` (the internal Docker network address) regardless of what
+  `.env` says — this always works and needs no configuration.
+- For the backend running **outside** Docker (local `.venv`, `alembic`, `pytest`),
+  `backend/app/config.py`'s `Settings` defaults to `postgres_host="localhost"` with no
+  `.env` auto-load. If you changed `POSTGRES_PORT` in `.env` to work around a
+  conflict, export it as a real shell env var before running `alembic`/`pytest`
+  locally (see Troubleshooting).
+
 ---
 
 ## Running everything with Docker Compose
@@ -115,9 +131,9 @@ This builds and starts four containers:
 
 | Service | Port (host) | What it is |
 |---|---|---|
-| `postgres` | 5432 | `pgvector/pgvector:pg16` — Postgres 16 with the pgvector extension available (not yet enabled/used until Milestone 2) |
+| `postgres` | 5432 | `pgvector/pgvector:pg16` — Postgres 16, `vector` extension enabled by the initial migration |
 | `redis` | 6379 | Redis 7 |
-| `backend` | 8000 | FastAPI skeleton, `GET /health` only |
+| `backend` | 8000 | FastAPI app; `GET /health` plus the DB models/repositories (no routes exposing them yet) |
 | `frontend` | 3000 | Next.js skeleton, one placeholder page |
 
 Verify it's up:
@@ -138,12 +154,30 @@ docker compose down
 (Data in the `postgres_data` named volume survives `down`; use `docker compose down -v`
 to also discard it — there is nothing of value in it yet at this milestone.)
 
-**Troubleshooting:** if `docker compose up` fails with a port-binding error like
-`ports are not available: ... bind: Only one usage of each socket address ...`, another
-process on the host is already using that port (commonly a `next dev`/`uvicorn`
-process left running from local, non-Docker development — see below). Find and stop it
-first (on Windows: `Get-NetTCPConnection -LocalPort <port>` to find the owning process
-ID, then `Stop-Process -Id <id>`), then retry.
+**Troubleshooting — port already in use:** if `docker compose up` fails with a
+port-binding error like `ports are not available: ... bind: Only one usage of each
+socket address ...`, another process on the host is already using that port (commonly
+a `next dev`/`uvicorn` process left running from local, non-Docker development). Find
+and stop it (on Windows: `Get-NetTCPConnection -LocalPort <port>` to find the owning
+process ID, then `Stop-Process -Id <id>`), then retry.
+
+**Troubleshooting — port 5432 auth failures with a local Postgres install:** if you
+have PostgreSQL installed natively on Windows, it may already be listening on
+`0.0.0.0:5432`, and Docker's own port mapping may only be reachable via a different
+address family (IPv6 `::`) — connections to `localhost:5432` can then land on the
+*wrong* server, producing a confusing
+`password authentication failed for user "incident_commander"` even though the
+Docker container's credentials are correct. Check with
+`Get-NetTCPConnection -LocalPort 5432 | Select LocalAddress,OwningProcess` — if you
+see two different owning processes, this is what's happening. Fix by changing
+`POSTGRES_PORT` in your local `.env` to a free port (e.g. `55432`) — this only changes
+the *host-published* port (see Environment variables above); the backend container is
+unaffected. Then export the same value when running `alembic`/`pytest` locally, e.g.
+(PowerShell):
+
+```powershell
+$env:POSTGRES_PORT = "55432"
+```
 
 ---
 
@@ -159,12 +193,69 @@ uvicorn app.main:app --reload
 `requirements-dev.txt` includes `requirements.txt` plus `pytest`/`httpx` for testing.
 For a container-only install, use `requirements.txt` alone.
 
-Run tests:
+Run tests (requires the `postgres` container running — see below):
 
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
 pytest -v
+```
+
+---
+
+## Database migrations (Alembic)
+
+Migrations live in `backend/alembic/`. `backend/alembic/env.py` reads the DB URL from
+`app.config.Settings` (the same source of truth the app uses) rather than a hardcoded
+value in `alembic.ini`, so it always targets whatever `POSTGRES_HOST`/`POSTGRES_PORT`
+your environment resolves to.
+
+Start Postgres first (either the full stack or just this service):
+
+```powershell
+docker compose up -d postgres
+```
+
+Then, from `backend/` with the venv active:
+
+```powershell
+alembic upgrade head              # apply all migrations
+alembic current                   # show the currently applied revision
+alembic downgrade base            # roll back everything (drops all tables)
+alembic revision --autogenerate -m "description"   # generate a new migration from model changes
+```
+
+After `--autogenerate`, always review the generated script before applying it —
+Alembic does not reliably autogenerate `DROP TYPE` statements for Postgres native
+enums used by dropped/changed columns, which breaks a later `downgrade` → `upgrade`
+cycle with `type "..." already exists`. The initial migration
+(`227ab4ca473c_initial_schema.py`) adds these explicitly in `downgrade()` — follow that
+pattern for any new enum types.
+
+Inside Docker, the backend image includes `alembic/` and `alembic.ini`, so migrations
+can also be run in the container (always targets `postgres:5432` on the internal
+network, regardless of host port config):
+
+```powershell
+docker compose exec backend python -m alembic upgrade head
+```
+
+### Repository / DAO layer
+
+`backend/app/repositories/` has one class per aggregate (`IncidentRepository`,
+`AgentExecutionRepository`, `EvidenceRepository`, `FindingRepository`,
+`HypothesisRepository`, `ActionRepository`, `ReportRepository`, `RunbookRepository`).
+Each takes a SQLAlchemy `Session` in its constructor — instantiate directly in scripts
+or tests, e.g.:
+
+```python
+from app.db.session import SessionLocal
+from app.repositories.incident_repository import IncidentRepository
+
+with SessionLocal() as session:
+    repo = IncidentRepository(session)
+    incident = repo.create(title="...", raw_trigger={...})
+    session.commit()
 ```
 
 ---

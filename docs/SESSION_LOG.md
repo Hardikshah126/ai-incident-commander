@@ -213,3 +213,263 @@ define models for every table listed in `docs/ARCHITECTURE.md` §5 (`incidents`,
 (image already supports it as of Milestone 1), add a thin repository/DAO layer, and
 write round-trip create/read pytest tests against the real Postgres container (not
 mocked) per `CLAUDE.md` §10.
+
+*(Note: this session's "nothing has been committed yet" above became stale later the
+same day — see Session 1.5 in git history: commit `2c67eb8` committed Sessions 0–1's
+work before Session 2 below began. Session log entries are append-only and not
+retroactively corrected.)*
+
+---
+
+## Session 2
+
+**Date:** 2026-08-17
+
+### Objective
+Implement Milestone 2 (core data model & persistence layer) exactly as scoped in
+`docs/ROADMAP.md`: SQLAlchemy models for every `docs/ARCHITECTURE.md` §5 table,
+Alembic migrations, pgvector extension enabled, a repository/DAO layer, and real
+Postgres round-trip/integration tests. No agents, LangGraph, frontend, or auth.
+
+### Completed
+- Resolved a gap in `docs/ARCHITECTURE.md` §5: it named "evidence refs" /
+  "supporting/contradicting evidence refs" relationships without specifying their
+  relational shape. Implemented as 3 explicit FK-backed join tables
+  (`finding_evidence_links`, `hypothesis_evidence_links` with a
+  `SUPPORTING`/`CONTRADICTING` flag, `verification_result_evidence_links`) rather than
+  denormalized JSON arrays — recorded as ADR-015.
+- Implemented all 14 tables in `backend/app/db/models.py` (SQLAlchemy 2.0 typed ORM):
+  the 11 from §5 plus the 3 join tables. UUID PKs (Python-generated), `ON DELETE
+  CASCADE` FKs, `0<=confidence<=1` CHECK constraints, indexes on all FK columns, 8
+  native Postgres enum types, `created_at`/`updated_at` timestamps throughout.
+  `runbook_chunks.embedding` is a 384-dim `pgvector` column (ADR-016, matching
+  ADR-011's `sentence-transformers`/`all-MiniLM-L6-v2` choice).
+- FK ownership resolved per the task's explicit lifecycle chains: `agent_executions`,
+  `hypotheses`, `recommended_actions` hang directly off `incidents`; `findings` and
+  `tool_calls`/`evidence` hang off `agent_executions` (not directly off `incidents`);
+  `verification_results` off `hypotheses`; `approvals` off `recommended_actions`.
+- `backend/app/config.py`: `Settings` (pydantic-settings) building `DATABASE_URL` from
+  `POSTGRES_*` env vars, defaulting to `localhost` with no `.env` auto-load.
+- `backend/app/db/base.py` (declarative `Base` with an explicit naming convention for
+  stable constraint names) and `backend/app/db/session.py` (engine, `SessionLocal`,
+  `get_db`).
+- Alembic initialized in `backend/alembic/`; `env.py` wired to `app.config.Settings`
+  (single source of truth for the DB URL, shared with the app) and
+  `app.db.base.Base.metadata`. One migration, `227ab4ca473c_initial_schema`: enables
+  `CREATE EXTENSION IF NOT EXISTS vector`, creates all 14 tables + 8 enums, and
+  explicitly drops the 8 enum types in `downgrade()` (Alembic's autogenerate does not
+  emit `DROP TYPE` for enums when a table using them is dropped — found via testing,
+  see Problems discovered).
+- Repository/DAO layer in `backend/app/repositories/` — 8 classes, one per aggregate
+  (`IncidentRepository`, `AgentExecutionRepository`, `EvidenceRepository`,
+  `FindingRepository`, `HypothesisRepository`, `ActionRepository`, `ReportRepository`,
+  `RunbookRepository`), each constructor-injected with a `Session`, no FastAPI
+  dependency — usable from scripts, tests, or future API routes alike.
+- 12 pytest tests, all against the real Docker Compose Postgres (no mocks):
+  connectivity (`test_db_connectivity.py`), clean-migration cycle via Alembic's
+  command API (`test_migrations.py`), pgvector extension availability + embedding
+  round-trip/similarity-search (`test_pgvector.py`), incident CRUD
+  (`test_incident_repository.py`), and full cross-entity relationship chains for all
+  three lifecycles named in the task — Incident→Agent Runs→Findings→Evidence,
+  Incident→Hypotheses→Verification Results, Incident→Actions→Approvals
+  (`test_investigation_lifecycle.py`). `backend/tests/conftest.py` provides a
+  `db_session` fixture using SQLAlchemy 2.0's `join_transaction_mode="create_savepoint"`
+  so every test runs in a rolled-back transaction — no separate test database, no
+  manual cleanup, fully repeatable.
+- Fixed `backend/Dockerfile` to also `COPY alembic ./alembic` and `alembic.ini` (it
+  previously only copied `app/`) so migrations can run inside the backend container.
+- Fixed a real bug in `docker-compose.yml`: the `backend` service's `environment:` now
+  hardcodes `POSTGRES_HOST=postgres`/`POSTGRES_PORT=5432` so the container's internal
+  DB connection is independent of whatever host-side port `.env`'s `POSTGRES_PORT`
+  publishes (ADR-017) — found while working around a local port-5432 conflict (see
+  Problems discovered) and worth fixing generally, not just for this machine.
+- Updated `.env.example`'s Postgres section with a clearer comment on the
+  host-vs-container-vs-local-dev distinction; changed its `POSTGRES_HOST` default from
+  `postgres` to `localhost` to match `Settings`'s local-dev-first default (the backend
+  container's own `POSTGRES_HOST` is now hardcoded in docker-compose.yml regardless,
+  per the fix above, so this only affects what a fresh `.env` copy defaults to for
+  host-side tooling).
+- Updated `docs/DEVELOPMENT.md`: new "Database migrations (Alembic)" and "Repository /
+  DAO layer" sections with exact commands; two new troubleshooting entries (host port
+  conflicts in general, and the specific native-Windows-Postgres-vs-Docker port-5432
+  conflict encountered this session); environment variables section now explains the
+  host/container/local-dev POSTGRES_HOST/PORT split.
+
+### Files changed
+- `backend/app/config.py` (new)
+- `backend/app/db/__init__.py`, `backend/app/db/base.py`, `backend/app/db/models.py`,
+  `backend/app/db/session.py` (new)
+- `backend/app/repositories/__init__.py` + 8 repository files (new)
+- `backend/alembic.ini`, `backend/alembic/env.py`, `backend/alembic/script.py.mako`,
+  `backend/alembic/README`, `backend/alembic/versions/227ab4ca473c_initial_schema.py`
+  (new)
+- `backend/requirements.txt` (added sqlalchemy, alembic, psycopg2-binary, pgvector)
+- `backend/Dockerfile` (now copies `alembic/` + `alembic.ini`)
+- `backend/tests/conftest.py`, `backend/tests/test_db_connectivity.py`,
+  `backend/tests/test_migrations.py`, `backend/tests/test_pgvector.py`,
+  `backend/tests/test_incident_repository.py`,
+  `backend/tests/test_investigation_lifecycle.py` (new)
+- `docker-compose.yml` (backend service `environment:` block added)
+- `.env.example` (Postgres section comment + `POSTGRES_HOST` default updated)
+- `.env` — local-only, gitignored: `POSTGRES_HOST=localhost`,
+  `POSTGRES_PORT=55432` (worked around this machine's native-Postgres port conflict)
+- `docs/ARCHITECTURE.md` (§5 rewritten to match the actual implemented schema; status
+  line updated)
+- `docs/DECISIONS.md` (ADR-015, ADR-016, ADR-017 appended)
+- `docs/ROADMAP.md` (Milestone 2 marked COMPLETE with dated verification note)
+- `docs/DEVELOPMENT.md` (migration/repository commands, troubleshooting, env var
+  explanation added)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/` against the real Docker Compose Postgres (`POSTGRES_PORT`
+overridden to `55432` locally — see Problems discovered): **12 passed, 0 failed.**
+Full suite re-run twice more to confirm repeatability; verified 0 residual rows in
+every application table afterward via direct SQL query. Separately verified inside the
+Docker Compose `backend` container: `docker compose exec backend python -m alembic
+current` → `227ab4ca473c (head)`, connecting via `postgres:5432` on the internal
+network.
+
+### Test results
+All green — 12/12 passing, consistently across repeated runs. No known-broken code
+checked in.
+
+### Decisions made
+ADR-015 (evidence-reference relationships as explicit join tables), ADR-016
+(`runbook_chunks.embedding` fixed at 384 dimensions for `all-MiniLM-L6-v2`), ADR-017
+(decoupling the backend container's internal DB address from the host-published port)
+— full detail in `docs/DECISIONS.md`.
+
+### Problems discovered
+- **Enum type cleanup on downgrade:** Alembic's `--autogenerate` produced a
+  `downgrade()` that calls `op.drop_table(...)` for every table but does not emit
+  `DROP TYPE` for the Postgres native enums those tables used. Running
+  `upgrade → downgrade → upgrade` failed the second `upgrade` with
+  `type "incident_status" already exists` because the enum type survived the table
+  drop. Fixed by adding explicit `DROP TYPE IF EXISTS ...` statements for all 8 enum
+  types at the end of `downgrade()`. This required manually cleaning up orphaned enum
+  types left in the dev database from the failed attempt before the fix could be
+  verified.
+- **`populate_existing` needed for repeated `get_with_relations` calls in one test:**
+  `IncidentRepository.get_with_relations` uses `selectinload` for `report` (among
+  others); calling it a second time in the same session *after* creating an
+  `IncidentReport` returned a stale `report=None` because the relationship was already
+  "loaded" (to `None`) in the identity map from the first call and SQLAlchemy didn't
+  re-fetch it. Fixed by adding `.execution_options(populate_existing=True)` to the
+  query — a real repository behavior fix, not just a test workaround, since any caller
+  re-fetching an already-loaded `Incident` after related data changes would hit the
+  same staleness.
+- **`now()` is transaction-scoped in Postgres, not statement-scoped:** an early draft
+  of `test_list_all_returns_created_incidents` asserted newest-first ordering by
+  `created_at`, which is unreliable because every `INSERT` inside one test's rolled-back
+  transaction shares the same `now()` value. Rewrote the test to check membership, not
+  ordering, and left a comment explaining why.
+- **Local host port 5432 conflict:** this dev machine has a native Windows PostgreSQL
+  service already listening on `0.0.0.0:5432`; Docker Desktop's published mapping for
+  the `postgres` container was only reliably reachable via a different address
+  resolution, so host-side connections intermittently landed on the wrong server
+  entirely, surfacing as a password-authentication failure against credentials that
+  were actually correct for the Docker container. Diagnosed via
+  `Get-NetTCPConnection`/`Get-Process`. Worked around locally via `.env`'s
+  `POSTGRES_PORT=55432` (gitignored, doesn't affect other machines), and this exposed
+  the more general bug fixed via ADR-017 above.
+
+### Known issues
+- No API routes expose the new data model yet (expected — Milestone 15, Phase 2).
+  Repositories are only reachable from Python code/tests right now, by design for this
+  milestone.
+- No ANN index (ivfflat/hnsw) on `runbook_chunks.embedding` — deliberately deferred to
+  Milestone 17 when real data volume exists to size one correctly (see ADR-016).
+- No linter/formatter (ruff/black/mypy) is configured in this project yet, so "run
+  formatting/linting" in this session's task list was a no-op — nothing to run.
+  Introducing one is a tooling decision for a future session, not done silently here.
+- Carried over from Milestone 1: `frontend`'s Next.js 14.2.35 still has `npm
+  audit`-flagged advisories only fixed by a Next 15/16 major bump (see
+  `docs/DEVELOPMENT.md` Known issues) — untouched this session, out of scope.
+
+### Current project state
+Milestones 0, 1, and 2 all COMPLETE per `docs/ROADMAP.md`. Repo has one commit
+(`2c67eb8`, Milestones 0–1); all of this session's Milestone 2 work is **uncommitted**
+in the working tree, per this session's explicit instruction not to commit yet. Full
+data model, migrations, and repository layer exist and are tested against real
+Postgres. No agents, LangGraph orchestration, SPE, or LLM integration exist yet — the
+backend still only exposes `GET /health` over HTTP.
+
+### Exact next step
+Await explicit user instruction to begin **Milestone 3: Simulated Production
+Environment — scenario 1 (N+1 query)** (`docs/ROADMAP.md`, Phase 0) — or, if the user
+wants the current Milestone 2 work committed first, do that (review diff, confirm no
+secrets/`.env`/`node_modules`/`.venv`/`__pycache__` staged, conventional commit
+message) before starting new work. Do not start Milestone 3, or any other milestone,
+unprompted. When authorized for Milestone 3: build a scenario-generator module
+producing deterministic, seedable, internally-correlated logs/metrics/deployment
+events for the N+1-query scenario, exposed via an internal tool-call-style API
+(`query_logs`, `query_metrics`, `query_deployments`) that later investigation agents
+will call — per `docs/ARCHITECTURE.md` §1 and §2, this is synthetic data generation
+only, not real infrastructure, and does not touch the Milestone 2 persistence layer
+directly (agents will persist *their* evidence/findings from it, not the SPE itself).
+
+---
+
+## Session 3
+
+**Date:** 2026-08-17
+
+### Objective
+Independently re-verify Milestone 2 end to end per an explicit checklist (remaining
+integration tests, pgvector round-trip, full cross-entity relationship chains, a fresh
+`upgrade → verify → downgrade → upgrade` migration cycle, constraints/indexes/extension
+verification, full test suite) before treating it as done. No new work was implied
+beyond verification — the checklist matched what Session 2 had already implemented.
+
+### Completed
+- Confirmed working tree state was unchanged from the end of Session 2 (same 9
+  modified + 11 new files, nothing regressed).
+- Started the `postgres` container fresh and confirmed the native-Windows-Postgres
+  port-5432 conflict (Session 2, ADR-017) is still present on this machine, so the
+  `POSTGRES_PORT=55432` local `.env` override is still required.
+- Ran the full `alembic upgrade head` → verify 15 tables present → `alembic downgrade
+  base` → verify only `alembic_version` remains → `alembic upgrade head` cycle again,
+  fresh. Clean, no errors, matching Session 2's result.
+- Directly queried `pg_constraint`/`pg_indexes`/`pg_extension` to verify, independent
+  of the ORM: 12 foreign keys, 2 `CHECK` constraints (`confidence` range on `findings`
+  and `hypotheses`), 1 `UNIQUE` constraint (`incident_reports.incident_id`), a primary
+  key on every table, an index on every FK column, and the `vector` extension at
+  version 0.8.6.
+- Ran the full backend test suite: **12 passed, 0 failed** — connectivity,
+  clean-migration, pgvector extension + embedding round-trip, incident CRUD, and all
+  three cross-entity relationship chains (Incident→Agent Execution→Finding→Evidence;
+  Incident→Hypothesis→Verification Result; Incident→Action→Approval).
+  Confirmed zero residual rows across all 14 application tables afterward via direct
+  SQL count, re-confirming test isolation/repeatability.
+- No code, schema, or test changes were made — nothing needed fixing.
+
+### Files changed
+None (verification only). Working tree is identical to the end of Session 2.
+
+### Tests run
+`pytest -v` from `backend/` against the real Docker Compose Postgres
+(`POSTGRES_PORT=55432`): **12 passed, 0 failed.**
+
+### Test results
+All green, consistent with Session 2.
+
+### Decisions made
+None — no new architectural decisions this session.
+
+### Problems discovered
+None new. Confirmed the Session 2 native-Postgres port conflict is a persistent
+characteristic of this machine (same process, same port), not a one-off.
+
+### Known issues
+Unchanged from Session 2 — see that entry.
+
+### Current project state
+Identical to end of Session 2: Milestones 0–2 complete per `docs/ROADMAP.md`, one git
+commit (`2c67eb8`, Milestones 0–1), Milestone 2's work independently re-verified and
+still uncommitted per explicit instruction not to commit yet.
+
+### Exact next step
+Same as Session 2: await explicit instruction to begin **Milestone 3: Simulated
+Production Environment — scenario 1 (N+1 query)**, or to commit the current Milestone
+2 work first. Do not start Milestone 3 unprompted.

@@ -22,6 +22,14 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      # Always the Postgres container's address on the internal Docker
+      # network -- independent of POSTGRES_HOST/POSTGRES_PORT in .env,
+      # which control the *host-published* port (see .env.example) and may
+      # be remapped (e.g. to avoid a local Postgres install already on
+      # 5432) without breaking container-to-container connectivity.
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     depends_on:

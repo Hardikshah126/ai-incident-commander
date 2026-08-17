@@ -1,9 +1,10 @@
 # ARCHITECTURE.md — AI Incident Commander
 
-**Status: pre-implementation.** Nothing described here is built yet (see
-`docs/ROADMAP.md`). This document describes the *target* architecture that
-implementation work must converge on. Update this file only when the actual
-architecture changes, per the Session End Protocol in `CLAUDE.md`.
+**Status: partially implemented.** §5 (persistence model) is implemented as of
+Milestone 2 — see `docs/ROADMAP.md` for what's built vs. still target-only. The rest of
+this document (SPE, agent graph, LLM provider abstraction) remains the *target*
+architecture that later milestones must converge on. Update this file only when the
+actual architecture changes, per the Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -169,20 +170,49 @@ snippets from a pgvector-backed store (operational knowledge base) as additional
 
 ## 5. Persistence model (Postgres — source of truth)
 
-Core tables (exact schema finalized at Milestone 2, recorded as a decision if it
-deviates from this sketch):
+**Status: implemented at Milestone 2** (`backend/app/db/models.py`, migration
+`backend/alembic/versions/227ab4ca473c_initial_schema.py`). 14 tables — the 11 below
+plus 3 join tables that give the "evidence refs" relationships a concrete relational
+shape (see `docs/DECISIONS.md` ADR-015). All PKs are UUIDs (Python-generated, not
+DB-generated). All FKs are `ON DELETE CASCADE`. `confidence` columns have a
+`0 <= x <= 1` check constraint.
 
-- `incidents`
-- `agent_executions` (agent name, execution id, incident id, started/finished, status)
-- `tool_calls` (execution id, tool name, input, output, duration)
-- `evidence` (source, raw payload, collected_at, linked tool_call)
-- `findings` (finding, evidence refs, evidence source, confidence, reasoning summary, timestamp, agent_execution_id)
-- `hypotheses` (description, confidence, supporting/contradicting evidence refs, status)
-- `verification_results` (hypothesis id, outcome, reasoning, evidence refs)
-- `recommended_actions` (description, risk level, rationale)
-- `approvals` (action id, approver, decision, decision timestamp)
-- `incident_reports` (final narrative + structured summary, generated_at)
-- `runbook_chunks` (pgvector embeddings for RAG)
+- `incidents` — title, raw_trigger (JSONB), status, service, severity, detected_at,
+  created_at, updated_at
+- `agent_executions` — incident_id (FK), agent_name, status, started_at, finished_at,
+  error_message, created_at
+- `tool_calls` — agent_execution_id (FK), tool_name, input/output (JSONB), duration_ms
+- `evidence` — tool_call_id (FK), source, raw_payload (JSONB), collected_at
+- `findings` — agent_execution_id (FK), finding_text, evidence_source, confidence,
+  reasoning_summary, created_at
+- `finding_evidence_links` — join table: finding_id + evidence_id (composite PK)
+- `hypotheses` — incident_id (FK), description, confidence, status, created_at
+- `hypothesis_evidence_links` — join table: hypothesis_id + evidence_id (composite PK)
+  + `relationship_type` (`SUPPORTING`/`CONTRADICTING`)
+- `verification_results` — hypothesis_id (FK), outcome, reasoning, created_at
+- `verification_result_evidence_links` — join table: verification_result_id +
+  evidence_id (composite PK)
+- `recommended_actions` — incident_id (FK), description, risk_level, rationale,
+  created_at
+- `approvals` — action_id (FK), approver, decision, decided_at
+- `incident_reports` — incident_id (FK, unique — one report per incident), narrative,
+  structured_summary (JSONB), generated_at
+- `runbook_chunks` — content, embedding (`pgvector`, 384 dimensions — see
+  `docs/DECISIONS.md` ADR-016), source, created_at
+
+FK ownership follows the three investigation-lifecycle chains directly: incidents own
+`agent_executions`, `hypotheses`, and `recommended_actions`; `findings` and
+`tool_calls`/`evidence` hang off `agent_executions` (not directly off `incidents`);
+`verification_results` hang off `hypotheses`; `approvals` hang off
+`recommended_actions`.
+
+Repository/DAO layer (`backend/app/repositories/`): one class per natural aggregate —
+`IncidentRepository`, `AgentExecutionRepository` (+ tool_calls),
+`EvidenceRepository`, `FindingRepository`, `HypothesisRepository` (+
+verification_results), `ActionRepository` (+ approvals), `ReportRepository`,
+`RunbookRepository`. Each takes a `Session` via its constructor — no FastAPI
+dependency, so they're usable from plain scripts, tests, and (later) API route
+handlers alike.
 
 Redis usage (transient only, never sole source of truth):
 - LangGraph short-term run state / checkpointing during an active run

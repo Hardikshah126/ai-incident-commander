@@ -62,7 +62,7 @@ MVP = Phase 0 + Phase 1 milestones below.
   or used yet.
 
 ### Milestone 2: Core data model & persistence layer
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Objective:** SQLAlchemy models + Alembic migrations for every table in
   `docs/ARCHITECTURE.md` §5.
 - **Scope:** models, migrations, a thin repository/DAO layer, pgvector extension
@@ -71,6 +71,22 @@ MVP = Phase 0 + Phase 1 milestones below.
 - **Acceptance criteria:** migrations apply cleanly to a fresh Postgres container;
   round-trip create/read tests pass for every table via pytest against real Postgres
   (not mocked).
+- **Verified 2026-08-17:** 14 tables (11 from §5 + 3 evidence-link join tables, ADR-015)
+  implemented in `backend/app/db/models.py`; single Alembic migration
+  (`227ab4ca473c_initial_schema`) enables `CREATE EXTENSION vector` and creates all
+  tables/enums/constraints/indexes. `alembic upgrade head` → `downgrade base` →
+  `upgrade head` cycle tested clean (enum-type cleanup fix required in downgrade — see
+  Known issues in `docs/SESSION_LOG.md` Session 2). 8-file repository/DAO layer
+  (`backend/app/repositories/`), one class per aggregate, constructor-injected
+  `Session`, no FastAPI dependency. 12 pytest tests, all passing against the real
+  Docker Compose Postgres (not mocked): connectivity, clean-migration, pgvector
+  extension + embedding round-trip, incident CRUD, and full cross-entity relationship
+  chains for all three lifecycles (Incident→Agent Runs→Findings→Evidence;
+  Incident→Hypotheses→Verification Results; Incident→Actions→Approvals). Each test
+  runs inside a rolled-back transaction (no residual rows after 2 consecutive full
+  suite runs, confirmed via row counts). Verified inside the Docker Compose backend
+  container too (`alembic current` → head against `postgres:5432` on the internal
+  network, independent of any host-side port remapping — see ADR-017).
 
 ### Milestone 3: Simulated Production Environment — scenario 1 (N+1 query)
 - **Status:** NOT_STARTED

@@ -180,3 +180,69 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
 - **Consequences:** Milestone 1's frontend work stays a minimal, non-functional
   skeleton (proves the toolchain runs) — no incremental feature-building on the
   frontend is in scope until Phase 2.
+
+## ADR-015: Evidence-reference relationships are explicit FK-backed join tables
+- **Date:** 2026-08-17 (Milestone 2)
+- **Context:** `docs/ARCHITECTURE.md` §5 names "evidence refs" on `findings`,
+  "supporting/contradicting evidence refs" on `hypotheses`, and "evidence refs" on
+  `verification_results`, but doesn't specify how those references are implemented
+  relationally. Milestone 2 required a concrete schema.
+- **Alternatives considered:** A JSONB array of evidence IDs on each referencing table
+  (rejected — no referential integrity, no FK constraints, violates the Milestone 2
+  requirement for "primary keys, foreign keys, constraints, indexes... relationships");
+  a single polymorphic `evidence_links` table with a `(source_type, source_id)` pair
+  (rejected — can't carry a real FK constraint against three different parent tables,
+  which is worse for integrity than three small, boring join tables).
+- **Rationale:** Three explicit many-to-many join tables — `finding_evidence_links`,
+  `hypothesis_evidence_links` (carries a `SUPPORTING`/`CONTRADICTING`
+  `relationship_type`), `verification_result_evidence_links` — implement exactly the
+  relationships §5 already names, each with real composite-PK FK constraints
+  (`ON DELETE CASCADE`). This is standard relational normalization of an
+  already-specified relationship, not a new conceptual entity.
+- **Consequences:** 3 tables beyond §5's 11-table sketch (14 total). Evidence rows can
+  be linked to multiple findings/hypotheses/verification results and vice versa, which
+  matches how investigation evidence is actually reused across reasoning steps.
+
+## ADR-016: `runbook_chunks.embedding` is a 384-dimension pgvector column
+- **Date:** 2026-08-17 (Milestone 2)
+- **Context:** ADR-011 chose local `sentence-transformers` for RAG embeddings but
+  didn't pin a specific model/dimension; the `runbook_chunks` table (§5) needed a
+  concrete column type at Milestone 2.
+- **Rationale:** `all-MiniLM-L6-v2` (384 dimensions) is the standard, small, fast
+  default `sentence-transformers` model and needs no GPU — appropriate for a ₹0, purely
+  local RAG store. The dimension is fixed in the schema (`pgvector.sqlalchemy.Vector(384)`)
+  since pgvector columns are dimension-typed.
+- **Consequences:** Milestone 17 (RAG) must use a 384-dim embedding model — if a
+  different model is chosen later, it requires a migration to alter the column, not
+  just a config change. No ANN index (ivfflat/hnsw) was added on this column yet —
+  deferred to Milestone 17 when real data volume and query patterns exist to size one
+  correctly; the plain column and extension are sufficient for Milestone 2's
+  round-trip/extension-availability tests.
+
+## ADR-017: Backend DB settings default to `localhost`; Docker Compose overrides the backend container explicitly
+- **Date:** 2026-08-17 (Milestone 2)
+- **Context:** Running `alembic`/`pytest` from the host (`.venv`, no Docker) needs to
+  reach Postgres via the port docker-compose.yml publishes to the host; the backend
+  *container* needs to reach Postgres via the internal Docker network hostname
+  (`postgres:5432`), which is unrelated to whatever host port is published. A real
+  conflict surfaced during Milestone 2: this dev machine has a native Windows
+  PostgreSQL service already bound to port 5432, so the published host port had to be
+  changed via a local `POSTGRES_PORT` override (in `.env`, not committed) — and that
+  same variable was being passed straight into the backend container via `env_file`,
+  which would have broken its internal connection.
+- **Alternatives considered:** Single `POSTGRES_PORT` value used for both host
+  publishing and the backend container's connection (rejected — the two are logically
+  different values that happen to share a name; conflating them breaks the moment
+  either one needs to differ, as it did here).
+- **Rationale:** `backend/app/config.py`'s `Settings` defaults to
+  `postgres_host="localhost"` with no `.env` auto-load, matching what
+  docker-compose.yml publishes to the host for local/test runs.
+  `docker-compose.yml`'s `backend` service now sets `POSTGRES_HOST=postgres` and
+  `POSTGRES_PORT=5432` directly in its `environment:` block, which overrides whatever
+  `env_file: .env` provides — so the container's internal connection is correct
+  regardless of what host port `.env`'s `POSTGRES_PORT` publishes.
+- **Consequences:** `.env.example`'s `POSTGRES_PORT` comment now documents this split
+  explicitly. Anyone hitting a port-5432 conflict on their own machine can change just
+  their local `.env`'s `POSTGRES_PORT` (host-side) without touching
+  `docker-compose.yml` or breaking the backend container. Documented as a
+  troubleshooting scenario in `docs/DEVELOPMENT.md`.

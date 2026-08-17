@@ -1,15 +1,20 @@
 """Builds the incident investigation graph shape from docs/ARCHITECTURE.md §3.
 
-Kept separate from the API layer, database repositories, the LLM
-provider, and the Simulated Production Environment -- this module only
-orchestrates the node functions in app/graph/nodes.py, none of which
-import any of those. See docs/DECISIONS.md ADR-020.
+Kept separate from the API layer -- this module only orchestrates the
+node functions in app/graph/nodes.py. `build_graph` is the one place that
+wires real infrastructure (an `LLMProvider`, a DB session factory) into
+the `triage` node; every other node stays a pure stub with no
+infrastructure dependency at all. See docs/DECISIONS.md ADR-020, ADR-021.
 """
+
+from collections.abc import Callable
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from sqlalchemy.orm import Session
 
+from app.db.session import SessionLocal
 from app.graph.nodes import (
     action_planning_node,
     deployment_investigation_node,
@@ -18,22 +23,34 @@ from app.graph.nodes import (
     final_report_node,
     human_approval_node,
     logs_investigation_node,
+    make_triage_node,
     metrics_investigation_node,
     prepare_reinvestigation_node,
     rca_node,
     route_after_aggregation,
     route_after_disagreement_gate,
-    triage_node,
     verification_node,
 )
 from app.graph.state import IncidentState
+from app.llm import LLMProvider, get_llm_provider
 
 INVESTIGATION_BRANCH_NODES = ("logs_investigation", "metrics_investigation", "deployment_investigation")
 
 
-def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
+def build_graph(
+    checkpointer: BaseCheckpointSaver | None = None,
+    *,
+    llm_provider: LLMProvider | None = None,
+    session_factory: Callable[[], Session] = SessionLocal,
+) -> CompiledStateGraph:
+    """`llm_provider` defaults to `get_llm_provider()` (Milestone 4's
+    factory -- `MockProvider` unless `LLM_PROVIDER=gemini` is configured).
+    Tests should pass a `MockProvider` explicitly rather than rely on the
+    default, so test behavior doesn't silently change if `.env` changes.
+    """
     graph = StateGraph(IncidentState)
 
+    triage_node = make_triage_node(llm_provider or get_llm_provider(), session_factory)
     graph.add_node("triage", triage_node)
     graph.add_node("logs_investigation", logs_investigation_node)
     graph.add_node("metrics_investigation", metrics_investigation_node)
@@ -81,11 +98,16 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
 
 
 def run_incident_workflow(
-    state: IncidentState, *, checkpointer: BaseCheckpointSaver | None = None, thread_id: str | None = None
+    state: IncidentState,
+    *,
+    checkpointer: BaseCheckpointSaver | None = None,
+    thread_id: str | None = None,
+    llm_provider: LLMProvider | None = None,
+    session_factory: Callable[[], Session] = SessionLocal,
 ) -> IncidentState:
     """Convenience wrapper: build, run to completion, and return a typed
     IncidentState (`.invoke()` itself returns a plain dict)."""
-    compiled = build_graph(checkpointer=checkpointer)
+    compiled = build_graph(checkpointer=checkpointer, llm_provider=llm_provider, session_factory=session_factory)
     config = {"configurable": {"thread_id": thread_id or str(state.incident_id)}} if checkpointer else None
     result = compiled.invoke(state, config=config)
     return IncidentState.model_validate(result)

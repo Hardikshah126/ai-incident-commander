@@ -175,11 +175,36 @@ MVP = Phase 0 + Phase 1 milestones below.
   passed, 0 failed.
 
 ### Milestone 6: Incident Triage Agent
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Dependencies:** Milestone 5.
 - **Acceptance criteria:** given a raw incident trigger, produces a validated
   `IncidentContext`; persisted `AgentExecution` row exists; tested against
   `MockProvider`.
+- **Verified 2026-08-17:** `backend/app/agents/triage.py` — `run_triage()` calls
+  `LLMProvider.generate_structured` with a versioned prompt
+  (`TRIAGE_PROMPT_VERSION`) and returns a validated `TriageResult` (severity,
+  affected service, summary, suspected impact, investigation plan, time window,
+  confidence, reasoning — no root-cause field). `app.graph.nodes.make_triage_node`
+  replaces the stub `triage` node body only — graph topology, parallel branches,
+  disagreement routing, and iteration limits are all byte-for-byte unchanged from
+  Milestone 5. Persists a real `AgentExecution` row (including on failure) plus a
+  `ToolCall` carrying the structured result, model name, and token usage (ADR-021 —
+  no schema change). 15 new tests (11 default + 1 explicitly-skipped Gemini
+  integration test, `@pytest.mark.integration`, auto-skips without a real
+  `GEMINI_API_KEY`): `TriageResult` validation, successful triage, provider failure,
+  malformed response, missing input, `AgentExecution`/`ToolCall` persistence
+  (`test_triage_agent.py`, real Postgres, no network), plus graph-level integration
+  (`test_graph_triage_integration.py`) proving the full graph still completes with
+  the real triage node, correctly threads `TriageResult` into `IncidentState`, and
+  that triage failure degrades gracefully without corrupting downstream stub
+  behavior. 4 pre-existing Milestone 5 tests were updated (not deleted) because they
+  asserted on `incident_context` fields that only existed on the now-removed
+  `IncidentContextStub` — see `docs/SESSION_LOG.md` Session 7 for the exact list and
+  why each change was necessary rather than a "refactor of unrelated nodes." Full
+  backend suite (Milestones 2–6): 88 passed, 1 skipped, 0 failed. Live Gemini smoke
+  test: skipped (no `GEMINI_API_KEY` in this environment, same caveat as Milestone
+  4) — the manual integration test exists and is documented in
+  `docs/DEVELOPMENT.md`, ready to run once a key is available.
 
 ### Milestone 7: Logs, Metrics, Deployment Investigation Agents
 - **Status:** NOT_STARTED

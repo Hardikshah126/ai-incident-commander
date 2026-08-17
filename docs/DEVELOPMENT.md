@@ -1,16 +1,18 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestones 1–5 complete.** A Docker Compose stack (Postgres with pgvector,
+**Status: Milestones 1–6 complete.** A Docker Compose stack (Postgres with pgvector,
 Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
 build and run end to end. The backend has a full data model, Alembic migrations, and a
 repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
 integration tests, a deterministic, in-memory Simulated Production Environment (§8)
 for the N+1-query scenario, a provider-agnostic LLM boundary (§6) with a Gemini
 implementation and a deterministic, network-free `MockProvider` (the default — the
-whole project runs at ₹0 with zero Gemini configuration), and a LangGraph
-orchestration skeleton (§3) with stub nodes proving the workflow shape — including the
-bounded disagreement loop — works before any real agent reasoning exists. No real
-agents exist yet — see `docs/ROADMAP.md` for what Milestone 6 onward adds.
+whole project runs at ₹0 with zero Gemini configuration), a LangGraph orchestration
+skeleton (§3) proving the workflow shape — including the bounded disagreement loop —
+works, and its first real agent: the Triage Agent (§3/§4, Milestone 6), classifying
+and planning investigations (never diagnosing) via `LLMProvider` with persisted
+`AgentExecution`/`ToolCall` records. Logs/Metrics/Deployment/RCA/Verification agents
+are still stubs — see `docs/ROADMAP.md` for what Milestone 7 onward adds.
 
 ---
 
@@ -343,11 +345,7 @@ monkeypatched fakes of the `google-genai` SDK — it never makes a real request.
 3. `get_llm_provider()` now returns a `GeminiProvider` that makes real
    (metered, free-tier) API calls.
 
-There is currently no code path in this repo that calls `generate_text`/
-`generate_structured` outside tests (no agents exist yet — Milestone 6+),
-so there is no "run the app against real Gemini" command yet; this section
-will grow one once an agent actually calls the provider. A one-off manual
-check in the meantime:
+A one-off manual check that the provider itself works:
 
 ```powershell
 .venv\Scripts\Activate.ps1
@@ -356,35 +354,64 @@ python -c "from app.llm import get_llm_provider; print(get_llm_provider().genera
 ```
 
 **Never commit a real API key.** `GEMINI_API_KEY` lives only in your local,
-gitignored `.env` — `.env.example` only ever has placeholder/blank values.
+gitignored `.env` — `.env.example` only ever has placeholder/blank values. Never paste
+a real key into this file or any other tracked file.
+
+### Real Gemini smoke test for the Triage Agent (Milestone 6+)
+
+`backend/tests/test_triage_agent_gemini_integration.py` is a real integration test —
+it makes one real, metered Gemini call. It is **not** part of the default test suite:
+it's marked `@pytest.mark.integration` and automatically `skip`s unless a real
+`GEMINI_API_KEY` is set in the environment (not just present in `.env` — `.env` isn't
+auto-loaded, see "Environment variables" above; export it or otherwise put it in the
+process environment).
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+$env:GEMINI_API_KEY = "<your key>"          # PowerShell; never commit this
+$env:LLM_PROVIDER = "gemini"                 # optional -- this test builds its own GeminiProvider directly
+pytest tests/test_triage_agent_gemini_integration.py -v -m integration
+```
+
+Every other agent's real-Gemini integration test (once later milestones add agents)
+should follow the same pattern: skip-by-default on missing key, `integration` marker,
+one real call, never in the default `pytest` run.
 
 ---
 
 ## LangGraph orchestration skeleton
 
 `backend/app/graph/` — see `docs/ARCHITECTURE.md` §3 for the full graph shape, state
-schema, loop-bound semantics, and checkpointing approach. No database, no network, no
-Gemini required to build or run the graph.
+schema, loop-bound semantics, and checkpointing approach. No Gemini/network required
+(the `triage` node uses `MockProvider` by default via `get_llm_provider()`), but as of
+Milestone 6, running the graph **does** need Postgres up (`docker compose up -d
+postgres`) — `triage` is a real agent that persists an `AgentExecution` row per call.
+If Postgres is unreachable or `incident_id` doesn't reference a real `Incident` row,
+`triage` degrades gracefully (`state.triage_error` is set, `incident_context` stays
+`None`, the rest of the graph still runs on the stub investigation branches) rather
+than crashing — see `docs/ARCHITECTURE.md` §3's Triage Agent subsection — but a
+meaningful run needs a real `Incident` row first (see below).
 
-Run just the graph tests (no Docker needed):
+Run all the graph tests (Postgres required as of Milestone 6):
 
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py -v
+pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py tests/test_graph_triage_integration.py -v
 ```
 
-Manually run the graph and inspect the result:
+Manually run the graph against a real incident and inspect the result:
 
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-python -c "import uuid; from app.graph import run_incident_workflow, IncidentState; r = run_incident_workflow(IncidentState(incident_id=uuid.uuid4(), raw_trigger={'service': 'checkout-service'})); print(r.status); print(r.final_report.summary)"
+python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'checkout-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'checkout-service'})); print(r.status); print(r.incident_context); print(r.final_report.summary)"
 ```
 
 Force specific routing paths via the test-only control fields on `IncidentState`
 (`app/graph/state.py` — real agents will never read these, they exist only because no
-real agent produces real confidence/failures yet):
+real investigation/RCA/verification agent produces real confidence/failures yet):
 
 ```python
 IncidentState(incident_id=..., raw_trigger={...}, force_branch_failures=["deployment"])
@@ -434,3 +461,12 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   off by default — graph tests were not run under a packet-level network monitor to
   independently verify zero outbound calls, only confirmed by running with zero Docker
   containers up and the expected/default (untraced) configuration.
+- `AgentExecution.started_at` (Postgres `server_default=func.now()`, transaction-start
+  time) and `.finished_at` (Python `datetime.now(timezone.utc)`, set by
+  `mark_succeeded`/`mark_failed`) come from two different clock sources — the Postgres
+  container's clock and the host Python process's clock. Observed a few milliseconds
+  of skew between them on a real persisted triage row (`finished_at` very slightly
+  *before* `started_at`) — harmless (nothing depends on their relative order; both are
+  still individually accurate to their own source), pre-existing in the Milestone 2
+  schema design, not introduced by Milestone 6. Not worth a schema change to unify the
+  clock source at this scale.

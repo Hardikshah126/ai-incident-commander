@@ -1,13 +1,20 @@
-"""Deterministic stub nodes for the incident investigation graph.
+"""Nodes for the incident investigation graph.
 
-No LLM calls, no database access, no simulated-production-environment
-access -- every node is a pure function of `IncidentState` that returns a
-predictable partial update. Real agent reasoning (Milestone 6+) will
-replace these bodies without changing the graph shape or state contract.
+`triage` (via `make_triage_node`) is the first real, LLM-backed node
+(Milestone 6) -- see app.agents.triage. Every other node below remains a
+deterministic stub: no LLM calls, no database access, no
+simulated-production-environment access, a pure function of
+`IncidentState` that returns a predictable partial update. Real agent
+reasoning (Milestone 7+) will replace these bodies one at a time without
+changing the graph shape or state contract.
 """
 
 import uuid
+from collections.abc import Callable
 
+from sqlalchemy.orm import Session
+
+from app.agents.triage import run_triage
 from app.graph.state import (
     ActionStub,
     ApprovalStatus,
@@ -16,12 +23,13 @@ from app.graph.state import (
     BranchStatus,
     FindingStub,
     HypothesisStub,
-    IncidentContextStub,
     IncidentState,
     ReportStub,
     VerificationResultStub,
     WorkflowStatus,
 )
+from app.llm.base import LLMProvider
+from app.repositories.agent_execution_repository import AgentExecutionRepository
 
 # Tunable constants for the deterministic stub decisions below. Real
 # thresholds (if any survive into real RCA logic) belong to Milestone 8+;
@@ -34,18 +42,61 @@ STUB_LOW_CONFIDENCE = 0.4
 _BRANCH_ORDER: tuple[BranchName, ...] = ("logs", "metrics", "deployment")
 
 
-def triage_node(state: IncidentState) -> dict:
-    service = state.raw_trigger.get("service", "unknown-service")
-    severity = state.raw_trigger.get("severity", "unknown")
-    return {
-        "status": WorkflowStatus.INVESTIGATING,
-        "incident_context": IncidentContextStub(service=service, severity=severity),
-        "investigation_plan": list(_BRANCH_ORDER),
-        # agent_execution_ids has an operator.add reducer (state.py) --
-        # return only the new id(s), never the accumulated list, or
-        # they'd be double-counted.
-        "agent_execution_ids": [uuid.uuid4()],
-    }
+def make_triage_node(
+    llm: LLMProvider, session_factory: Callable[[], Session]
+) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function: the real triage node needs an
+    `LLMProvider` and a DB session, and neither belongs in `IncidentState`
+    (infrastructure, not workflow state) or in a LangGraph node's fixed
+    `(state) -> dict` signature. `app.graph.graph.build_graph` closes over
+    these at graph-construction time -- this is the one place in the
+    graph package that wires infrastructure, everything else stays pure.
+    """
+
+    def triage_node(state: IncidentState) -> dict:
+        with session_factory() as session:
+            repo = AgentExecutionRepository(session)
+            try:
+                outcome = run_triage(
+                    incident_id=state.incident_id,
+                    raw_trigger=state.raw_trigger,
+                    llm=llm,
+                    agent_executions=repo,
+                )
+            except Exception as exc:
+                # Broad on purpose: this is the documented outer safety
+                # net for every triage failure mode (LLM failure,
+                # malformed response, missing input, or a persistence
+                # failure such as incident_id not referencing a real
+                # Incident row, or the database being unreachable at all
+                # -- see app.agents.triage.run_triage's docstring). The
+                # workflow must not look silently successful after this.
+                try:
+                    # Persist whatever mark_failed already wrote, if
+                    # anything did (e.g. an LLM failure after the
+                    # execution row was created successfully).
+                    session.commit()
+                except Exception:
+                    # The transaction itself is unusable (e.g. the DB was
+                    # unreachable before any row could even be created) --
+                    # nothing to persist, just clean up the session.
+                    session.rollback()
+                return {
+                    "status": WorkflowStatus.INVESTIGATING,
+                    "triage_error": f"triage: {exc}",
+                    "investigation_plan": list(_BRANCH_ORDER),
+                }
+            session.commit()
+
+        return {
+            "status": WorkflowStatus.INVESTIGATING,
+            "incident_context": outcome.result,
+            "triage_error": None,
+            "investigation_plan": list(_BRANCH_ORDER),
+            "agent_execution_ids": [outcome.execution_id],
+        }
+
+    return triage_node
 
 
 def _investigation_branch(branch: BranchName, state: IncidentState) -> dict:
@@ -63,7 +114,7 @@ def _investigation_branch(branch: BranchName, state: IncidentState) -> dict:
             finding=FindingStub(
                 source=branch,
                 confidence=STUB_BRANCH_CONFIDENCE,
-                summary=f"stub {branch} finding for {state.incident_context.service if state.incident_context else 'unknown-service'}",
+                summary=f"stub {branch} finding for {state.incident_context.affected_service if state.incident_context else 'unknown-service'}",
             ),
             evidence_id=uuid.uuid4(),
         )

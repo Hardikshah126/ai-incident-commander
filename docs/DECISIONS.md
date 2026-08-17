@@ -337,3 +337,42 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   actually needs it, not now. The two test-control fields must not be read by any
   future real agent implementation — they exist solely to make this skeleton's control
   flow exercisable.
+
+## ADR-021: An agent's structured LLM output is persisted as a `ToolCall`, not a new column or table
+- **Date:** 2026-08-17 (Milestone 6)
+- **Context:** Milestone 6 needed to persist the Triage Agent's structured result and
+  execution metadata (model name, token usage) somewhere. `agent_executions`
+  (Milestone 2) has only lifecycle columns — `id`, `incident_id`, `agent_name`,
+  `status`, `started_at`, `finished_at`, `error_message`, `created_at` — no column for
+  a structured result, a model/provider name, or usage metadata. This is the "if
+  storing the structured result requires a schema decision, stop and document it"
+  case the milestone's task called out explicitly.
+- **Alternatives considered:**
+  - Add `model`, `usage`, and a `result` JSONB column directly to `agent_executions` —
+    rejected: this milestone's own scope explicitly says "do not redesign the
+    database," and a migration wasn't necessary once the alternative below was
+    considered — see Rationale.
+  - A new table (e.g. `agent_results`) dedicated to structured agent output — rejected
+    for the same reason, and for being genuinely unnecessary: an equally appropriate
+    existing structured-persistence boundary already exists (below).
+- **Rationale:** `tool_calls` (Milestone 2) already has exactly the right shape —
+  `agent_execution_id`, `tool_name`, `input` (JSONB), `output` (JSONB),
+  `duration_ms` — for "an agent invoked something bounded and got structured data
+  back." An LLM call fits that shape: `run_triage`
+  (`backend/app/agents/triage.py`) persists it as a `ToolCall` with
+  `tool_name="llm.generate_structured"`, `input` containing the prompt version and
+  raw trigger, and `output` containing `{"result": <TriageResult as JSON>, "model":
+  ..., "usage": {...}}`. This is a genuine (if broader-than-originally-envisioned)
+  reuse of an existing boundary, not an invented one: `docs/ARCHITECTURE.md`'s
+  original `tool_calls` description ("investigation agents call into the SPE's
+  internal tool API") only anticipated SPE queries as "tools"; this decision extends
+  that concept to "any bounded external call an agent makes," which an LLM call
+  clearly is. No migration, no schema change.
+- **Consequences:** `agent_executions` itself remains lifecycle-only — to find what an
+  agent actually produced, join to its `tool_calls`. Every future real agent
+  (Milestone 7+) that calls an `LLMProvider` should follow the same pattern
+  (`tool_name` describing the call, `output` carrying `result`/`model`/`usage`) for
+  consistency, rather than each inventing its own ad hoc persistence shape. If a
+  future milestone finds it needs to *query* agent results directly (not just via a
+  join) at real scale, that is a new decision, not an incremental extension of this
+  one.

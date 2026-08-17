@@ -1,14 +1,17 @@
 """LangGraph state schema for the incident investigation workflow.
 
 This is workflow-execution state, not a copy of the persistence schema
-(backend/app/db/models.py). Once real agents exist (Milestone 6+) and
-actually persist Finding/Hypothesis/VerificationResult/etc. rows, this
-state should hold `*_ids: list[uuid.UUID]` referencing those rows instead
-of the *Stub types below -- the stub types exist only because nothing is
-persisted yet in this skeleton (see docs/DECISIONS.md ADR-020). Field
-names are deliberately different from the DB columns they'll eventually
-be replaced by (`summary` not `finding_text`, `source` not
-`evidence_source`, ...) so this is never mistaken for the real schema.
+(backend/app/db/models.py). `incident_context` now holds the real Triage
+Agent's `TriageResult` (Milestone 6) -- the first state field backed by a
+real agent instead of a stub. Every other *Stub type below is still a
+stand-in only because no other real agent exists yet (Milestone 7+ will
+replace them one at a time the same way); once real agents persist real
+Finding/Hypothesis/VerificationResult/etc. rows, this state should hold
+`*_ids: list[uuid.UUID]` referencing those rows instead (see
+docs/DECISIONS.md ADR-020). Stub field names are deliberately different
+from the DB columns they'll eventually be replaced by (`summary` not
+`finding_text`, `source` not `evidence_source`, ...) so this is never
+mistaken for the real schema.
 """
 
 import enum
@@ -17,6 +20,8 @@ import uuid
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.agents.triage import TriageResult
 
 
 class WorkflowStatus(str, enum.Enum):
@@ -43,15 +48,6 @@ class ApprovalStatus(str, enum.Enum):
 
 
 BranchName = Literal["logs", "metrics", "deployment"]
-
-
-class IncidentContextStub(BaseModel):
-    """Stand-in for the real triage output (Milestone 6's IncidentContext).
-    Deliberately minimal -- just enough for the skeleton's stub branches to
-    react to."""
-
-    service: str
-    severity: str = "unknown"
 
 
 class FindingStub(BaseModel):
@@ -97,7 +93,15 @@ class IncidentState(BaseModel):
     # --- incident identifier/context ---
     incident_id: uuid.UUID
     raw_trigger: dict = Field(default_factory=dict)
-    incident_context: IncidentContextStub | None = None
+    # Real Triage Agent output (Milestone 6) -- classification and
+    # investigation planning, never a root cause (see app.agents.triage).
+    incident_context: TriageResult | None = None
+    # Set when triage itself failed (LLM/persistence/missing-input) so the
+    # workflow can complete without silently looking like triage
+    # succeeded. Distinct from `errors` (owned entirely by
+    # evidence_aggregation_node, overwritten each pass) so a triage
+    # failure is never clobbered by a later aggregation update.
+    triage_error: str | None = None
 
     # --- workflow status ---
     status: WorkflowStatus = WorkflowStatus.TRIAGE

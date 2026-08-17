@@ -947,3 +947,221 @@ against a `MockProvider` in tests, replace `triage_node`'s stub body with this r
 logic (the graph shape itself should not need to change), and persist an
 `AgentExecution` row (Milestone 2's repository layer) for it. Do not start Milestone
 6, or any other milestone, unprompted.
+
+*(Note: this became stale later the same day — commit `b338b9c` committed Milestone
+5's work before Session 7 below began. Session log entries are append-only and not
+retroactively corrected.)*
+
+---
+
+## Session 7
+
+**Date:** 2026-08-17
+
+### Objective
+Implement Milestone 6 (Incident Triage Agent): the first real, LLM-backed agent,
+replacing only the `triage` node's stub body. Real `TriageResult` via `LLMProvider`,
+persisted `AgentExecution`/`ToolCall` records, graceful failure handling, graph
+topology unchanged. No other agent, no RAG, no frontend, no Redis.
+
+### Completed
+- No new third-party dependency this session — `app/agents/` and its tests use only
+  what Milestones 2/4/5 already installed (`langgraph` was already added in Milestone
+  5; only `backend/pytest.ini` is a new file at the dependency-adjacent level, to
+  register the `integration` marker).
+- `backend/app/agents/triage.py`: `Severity` enum, `TriageResult` (severity,
+  affected_service, summary, suspected_impact, investigation_plan: list[str],
+  time_window_start/end, confidence [0,1], reasoning_summary — **no root-cause
+  field**), `TRIAGE_PROMPT_VERSION`/`TRIAGE_SYSTEM_PROMPT` (explicitly forbids
+  inventing evidence and claiming a root cause), `build_triage_prompt`,
+  `TriageInputError`, `TriageOutcome` (NamedTuple: execution_id + result),
+  `run_triage()`. Imports only `LLMProvider` (never a concrete provider) and
+  `AgentExecutionRepository` (never a `Session`) — matches the required
+  Graph→Agent→LLMProvider/Repository→Infrastructure layering exactly.
+- `backend/app/graph/state.py`: removed `IncidentContextStub` (superseded — it was
+  always a stand-in for exactly what `TriageResult` now is); `incident_context` is
+  now typed `TriageResult | None`; added `triage_error: str | None` as its own field,
+  deliberately separate from `errors` (which `evidence_aggregation_node` fully
+  owns/overwrites every pass — a shared field would have let a triage failure get
+  silently clobbered the moment aggregation ran).
+- `backend/app/graph/nodes.py`: replaced the stub `triage_node` function with
+  `make_triage_node(llm, session_factory)`, a factory returning a closure — LangGraph
+  node functions are fixed `(state) -> dict`, so infrastructure (an `LLMProvider`, a
+  DB session) has to be captured at graph-construction time, not read from state.
+  Fixed the one other call site touching the old stub type
+  (`_investigation_branch`'s finding summary: `.service` → `.affected_service`).
+- `backend/app/graph/graph.py`: `build_graph`/`run_incident_workflow` now accept
+  `llm_provider` (defaults to `get_llm_provider()`, Milestone 4 — `MockProvider`
+  unless `LLM_PROVIDER=gemini`) and `session_factory` (defaults to `SessionLocal`).
+  This is the one place in `app/graph/` that imports DB/LLM infrastructure — every
+  other node function still doesn't.
+- `backend/app/graph/checkpoint.py`: added `TriageResult`/`Severity`
+  (`app.agents.triage`) to the checkpointer's explicit msgpack allowlist and removed
+  the dead `IncidentContextStub` entry — found by an existing test failing with a
+  "blocked deserialization" warning turning into a `dict`-not-`TriageResult`
+  `AttributeError` once real triage output started flowing through checkpoints.
+- **Two real bugs found and fixed via manual smoke testing before any test existed to
+  catch them:**
+  1. `triage_node`'s exception handler called `session.commit()` unconditionally to
+     persist whatever `mark_failed` wrote — but when the *very first* operation
+     (`create_execution`'s flush) fails (e.g. DB unreachable, wrong password, FK
+     violation because `incident_id` doesn't reference a real `Incident`), the
+     session's transaction is already poisoned, and `commit()` itself then raises
+     `sqlalchemy.exc.PendingRollbackError`, escaping `triage_node` and crashing the
+     whole graph invocation — exactly the "misleading/crashed state" the milestone
+     said to avoid. Fixed by wrapping that commit in its own try/except that falls
+     back to `session.rollback()`.
+  2. The checkpoint-allowlist gap above.
+- Manually verified (via `python -c`, not just assertions) all three failure-boundary
+  scenarios before writing tests: (a) DB completely unreachable → graceful
+  degradation, `triage_error` set, graph still reaches `COMPLETE`; (b) real Postgres
+  + real `Incident` row + `MockProvider` → full success, inspected the persisted
+  `AgentExecution` (status=SUCCEEDED, timestamps, no error) and its `ToolCall`
+  (`tool_name="llm.generate_structured"`, `output` containing `result`/`model`/
+  `usage`) directly via the repository layer; (c) confirmed only `triage` became
+  real — `findings` still exactly 3 Milestone-5 stub findings, verification/action/
+  approval nodes produced identical stub output to before.
+- **Adapted 4 pre-existing Milestone 5 test assertions** that directly checked
+  `incident_context.service` (a field that only existed on the now-removed
+  `IncidentContextStub`) — not a refactor of any node's logic, a necessary
+  consequence of triage becoming real:
+  - `test_graph_execution.py::test_final_state_shape_on_the_agreement_path`: now uses
+    the new `real_incident_id` fixture + an explicit `MockProvider(next_data=...)`
+    for determinism, and asserts `.affected_service`/`== canned` instead of
+    `.service`.
+  - `test_graph_execution.py::test_incident_context_derived_from_raw_trigger`:
+    **removed** — its exact purpose (asserting `TriageResult` content) is now
+    covered more completely by the new `test_graph_triage_integration.py`, and
+    auto-filled `MockProvider` output doesn't semantically read `raw_trigger`
+    (Milestone 4's mock is a deterministic filler, not comprehension), so the
+    original assertion couldn't be preserved as-is without becoming misleading about
+    what it was actually testing.
+  - `test_graph_checkpointing.py::test_different_threads_do_not_share_checkpointed_state`:
+    now creates two real, committed `Incident` rows directly (manual create +
+    try/finally cleanup, since `real_incident_id` only provides one per test) and
+    passes distinct `MockProvider(next_data=...)` per thread; fixed `.service` →
+    `.affected_service`.
+  - `backend/tests/conftest.py`: added the `real_incident_id` fixture (creates a
+    real, committed `Incident`, yields its id, deletes it — cascading — afterward).
+    Necessary because `triage_node` opens its own DB session per call (to be usable
+    outside any single test's transaction), so it can't participate in the existing
+    `db_session` fixture's rolled-back-transaction isolation the rest of the suite
+    relies on.
+- Wrote 15 new tests:
+  - `test_triage_agent.py` (7): `TriageResult` validation (confidence bounds, no
+    root-cause field), successful triage, provider failure, malformed response,
+    missing `raw_trigger`, `AgentExecution`+`ToolCall` persistence with
+    model/usage/result content. Uses the standard `db_session` rollback fixture (both
+    the `Incident` and `AgentExecution` are created within the same session/
+    transaction here, so no FK issue and no special cleanup needed — unlike the
+    graph-level tests).
+  - `test_graph_triage_integration.py` (4): full graph completes with real triage;
+    state includes the real triage execution id (4 total: 1 triage + 3 stub
+    branches); triage failure (empty `raw_trigger`) doesn't corrupt the rest of the
+    graph; the disagreement loop still works unchanged with real triage in the mix.
+  - `test_triage_agent_gemini_integration.py` (1, `@pytest.mark.integration`,
+    auto-skips without a real `GEMINI_API_KEY`): one real Gemini call, never part of
+    the default run. Added `backend/pytest.ini` to register the `integration` marker.
+- Ran the full backend suite 3 times in a row to confirm repeatability given the new
+  tests commit real rows outside the rollback-fixture pattern: **88 passed, 1 skipped
+  (Gemini, no key), 0 failed**, each time. Verified zero residual rows in `incidents`/
+  `agent_executions` afterward via direct SQL count — the new fixtures' cleanup works.
+
+### Files changed
+- `backend/app/agents/__init__.py`, `triage.py` (new)
+- `backend/app/graph/state.py` (`IncidentContextStub` removed, `incident_context`
+  retyped to `TriageResult`, `triage_error` field added)
+- `backend/app/graph/nodes.py` (`triage_node` → `make_triage_node` factory; one
+  `.service` → `.affected_service` fix)
+- `backend/app/graph/graph.py` (`llm_provider`/`session_factory` params added to
+  `build_graph`/`run_incident_workflow`)
+- `backend/app/graph/checkpoint.py` (allowlist updated for `TriageResult`/`Severity`,
+  dead `IncidentContextStub` entry removed)
+- `backend/tests/conftest.py` (`real_incident_id` fixture added)
+- `backend/tests/test_triage_agent.py`, `test_graph_triage_integration.py`,
+  `test_triage_agent_gemini_integration.py` (new)
+- `backend/tests/test_graph_execution.py` (2 of 4 tests updated/removed, see above)
+- `backend/tests/test_graph_checkpointing.py` (1 of 4 tests updated, see above)
+- `backend/pytest.ini` (new — registers the `integration` marker)
+- `docs/ARCHITECTURE.md` (§3 implementation section + new Triage Agent subsection;
+  §4 table's Incident Triage row updated; §5's `tool_calls` bullet updated per
+  ADR-021; top status line updated)
+- `docs/DECISIONS.md` (ADR-021 appended)
+- `docs/ROADMAP.md` (Milestone 6 marked COMPLETE with dated verification note)
+- `docs/DEVELOPMENT.md` (LLM Provider section: real-Gemini-triage-smoke-test
+  instructions added; LangGraph section: Postgres-now-required note, updated manual
+  run example, updated test file list; top status line updated; 1 new Known issues
+  entry — clock-source timestamp skew)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout — triage now needs
+it even for tests using `MockProvider`, since it always attempts real persistence):
+- New Milestone 6 files alone: 11 passed, 1 skipped (Gemini), 0 failed.
+- Full suite, run 3 times for repeatability: **88 passed, 1 skipped, 0 failed** each
+  time. Zero residual rows confirmed via direct SQL after each run.
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-021: an agent's structured LLM output and execution metadata (model, usage) are
+persisted as a `ToolCall` row (`tool_name="llm.generate_structured"`), reusing that
+table's existing JSONB `input`/`output` columns rather than adding new columns to
+`agent_executions` or a new table. Full context, alternatives considered, and
+consequences (including the expectation that future real agents follow the same
+pattern) in `docs/DECISIONS.md`.
+
+### Problems discovered
+- The `PendingRollbackError`-on-commit bug (real, found via manual testing, fixed
+  before any test existed — see Completed above).
+- The checkpoint-allowlist gap for the new real-agent output type (same).
+- 4 pre-existing Milestone 5 test assertions broke because they depended on the now-
+  removed `IncidentContextStub`'s exact shape — expected and necessary given the task
+  explicitly asked triage to update `IncidentState`'s `incident_context`; adapted
+  rather than routed around.
+- Discovered (not a regression, a new fact this milestone's real persistence exposed)
+  that running the graph now requires a **real, committed `Incident` row** for triage
+  to succeed (the `agent_executions.incident_id` FK is `NOT NULL`) — Milestone 5's
+  tests, which used random non-persisted UUIDs, would have silently exercised only
+  triage's failure path forever without the `real_incident_id` fixture and explicit
+  updates. This is documented, not hidden.
+
+### Known issues
+- Running the graph (and its full test suite) now requires Postgres, even when using
+  `MockProvider` — a real, intentional consequence of triage being the first
+  persistence-touching real node; documented in `docs/DEVELOPMENT.md`, not a defect.
+- Live Gemini smoke test for triage not run — no `GEMINI_API_KEY` in this
+  environment; the test exists, is documented, and auto-skips safely (same pattern
+  and same caveat as Milestone 4's untested `GeminiProvider` live path).
+- The `finished_at`-before-`started_at` clock-skew observation (Postgres server clock
+  vs. Python host clock) — cosmetic, pre-existing in the Milestone 2 schema design,
+  documented in `docs/DEVELOPMENT.md`, not fixed.
+- `TriageResult.investigation_plan` (the LLM's free-text recommendation) is not yet
+  wired into which investigation branches actually run — `IncidentState.investigation_plan`
+  (the graph's own field controlling which stub nodes fire) is still hardcoded to all
+  3 branches, unconditionally, exactly as in Milestone 5. Intentional — investigation
+  agents reacting to triage's plan is Milestone 7+ scope, not this one.
+- Carried over, untouched: native-Windows-Postgres port-5432 workaround (Session 2),
+  Next.js `npm audit` items (Session 1).
+
+### Current project state
+Milestones 0–6 complete per `docs/ROADMAP.md`. Repo has four commits (`23ee188`
+Milestones 0–2, `b4bb43c` Milestone 3, `cc4a2ac` Milestone 4, `b338b9c` Milestone 5,
+as of this session's start). This session's Milestone 6 work is **uncommitted**, per
+no explicit instruction to commit yet. The Triage Agent is the only real agent;
+Logs/Metrics/Deployment/RCA/Verification/Action-Planning/Human-Approval/Final-Report
+are still Milestone 5 stubs. No RAG, no frontend functionality. The backend still
+only exposes `GET /health` over HTTP — the graph (including real triage) is only
+reachable from Python code/tests, not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone
+6 work (review diff, confirm no secrets/generated files staged, conventional commit
+message), and/or (b) begin **Milestone 7: Logs, Metrics, Deployment Investigation
+Agents** (`docs/ROADMAP.md`, Phase 1) — implement all three investigation agents
+against the Milestone 3 SPE scenario, each producing structured `Finding[]`, replacing
+`logs_investigation_node`/`metrics_investigation_node`/`deployment_investigation_node`'s
+stub bodies (same closure-factory pattern this session established for `triage`) while
+leaving the graph topology, disagreement loop, and downstream stub nodes unchanged. Do
+not start Milestone 7, or any other milestone, unprompted.

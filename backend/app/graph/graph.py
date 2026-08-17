@@ -1,0 +1,91 @@
+"""Builds the incident investigation graph shape from docs/ARCHITECTURE.md §3.
+
+Kept separate from the API layer, database repositories, the LLM
+provider, and the Simulated Production Environment -- this module only
+orchestrates the node functions in app/graph/nodes.py, none of which
+import any of those. See docs/DECISIONS.md ADR-020.
+"""
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from app.graph.nodes import (
+    action_planning_node,
+    deployment_investigation_node,
+    disagreement_gate_node,
+    evidence_aggregation_node,
+    final_report_node,
+    human_approval_node,
+    logs_investigation_node,
+    metrics_investigation_node,
+    prepare_reinvestigation_node,
+    rca_node,
+    route_after_aggregation,
+    route_after_disagreement_gate,
+    triage_node,
+    verification_node,
+)
+from app.graph.state import IncidentState
+
+INVESTIGATION_BRANCH_NODES = ("logs_investigation", "metrics_investigation", "deployment_investigation")
+
+
+def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
+    graph = StateGraph(IncidentState)
+
+    graph.add_node("triage", triage_node)
+    graph.add_node("logs_investigation", logs_investigation_node)
+    graph.add_node("metrics_investigation", metrics_investigation_node)
+    graph.add_node("deployment_investigation", deployment_investigation_node)
+    graph.add_node("evidence_aggregation", evidence_aggregation_node)
+    graph.add_node("rca", rca_node)
+    graph.add_node("disagreement_gate", disagreement_gate_node)
+    graph.add_node("prepare_reinvestigation", prepare_reinvestigation_node)
+    graph.add_node("verification", verification_node)
+    graph.add_node("action_planning", action_planning_node)
+    graph.add_node("human_approval", human_approval_node)
+    graph.add_node("final_report", final_report_node)
+
+    graph.add_edge(START, "triage")
+
+    # Fan-out: structurally parallel investigation branches.
+    for node_name in INVESTIGATION_BRANCH_NODES:
+        graph.add_edge("triage", node_name)
+        graph.add_edge("prepare_reinvestigation", node_name)
+
+    # Fan-in: evidence_aggregation waits for all active branches to finish.
+    for node_name in INVESTIGATION_BRANCH_NODES:
+        graph.add_edge(node_name, "evidence_aggregation")
+
+    graph.add_conditional_edges(
+        "evidence_aggregation",
+        route_after_aggregation,
+        {"rca": "rca", "terminal_failure": "final_report"},
+    )
+
+    graph.add_edge("rca", "disagreement_gate")
+
+    graph.add_conditional_edges(
+        "disagreement_gate",
+        route_after_disagreement_gate,
+        {"verification": "verification", "reinvestigate": "prepare_reinvestigation"},
+    )
+
+    graph.add_edge("verification", "action_planning")
+    graph.add_edge("action_planning", "human_approval")
+    graph.add_edge("human_approval", "final_report")
+    graph.add_edge("final_report", END)
+
+    return graph.compile(checkpointer=checkpointer)
+
+
+def run_incident_workflow(
+    state: IncidentState, *, checkpointer: BaseCheckpointSaver | None = None, thread_id: str | None = None
+) -> IncidentState:
+    """Convenience wrapper: build, run to completion, and return a typed
+    IncidentState (`.invoke()` itself returns a plain dict)."""
+    compiled = build_graph(checkpointer=checkpointer)
+    config = {"configurable": {"thread_id": thread_id or str(state.incident_id)}} if checkpointer else None
+    result = compiled.invoke(state, config=config)
+    return IncidentState.model_validate(result)

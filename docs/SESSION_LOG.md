@@ -782,3 +782,168 @@ commit message), and/or (b) begin **Milestone 5: LangGraph orchestration skeleto
 disagreement-loop routing with a bounded retry count, per Milestones 2 (persistence)
 and 4 (this milestone's `LLMProvider`) as dependencies. Do not start Milestone 5, or
 any other milestone, unprompted.
+
+*(Note: this became stale later the same day — commit `cc4a2ac` committed Milestone
+4's work before Session 6 below began. Session log entries are append-only and not
+retroactively corrected.)*
+
+---
+
+## Session 6
+
+**Date:** 2026-08-17
+
+### Objective
+Implement Milestone 5 (LangGraph orchestration skeleton) exactly as scoped: the graph
+shape from `docs/ARCHITECTURE.md` §3 with deterministic stub nodes, structurally
+parallel investigation, a bounded disagreement loop, branch-level and terminal
+failure handling, and the smallest appropriate checkpoint mechanism — no real agent
+reasoning, no Gemini calls, no SPE access, no frontend, no Redis.
+
+### Completed
+- Dependency: added `langgraph==1.2.11` (current stable; deliberately not the stale
+  pre-1.0 `0.2.x` line that resolves by default without an upper-bound-only
+  constraint) to `backend/requirements.txt`. Pulls in `langchain-core` (LangGraph's
+  own primitives dependency, not the full LangChain framework — no LangChain chain/
+  agent abstractions used anywhere) and `langgraph-checkpoint`. Reinstalled from
+  `requirements-dev.txt` for a consistent resolution and re-verified `test_health.py`/
+  MockProvider/SPE tests still pass under the resulting dependency set (websockets
+  version shifted again, no functional impact).
+- `backend/app/graph/state.py`: `IncidentState` — a Pydantic `BaseModel` (not a
+  `TypedDict`, matching `docs/ARCHITECTURE.md` §3's "all of this is a Pydantic model"
+  requirement) covering every field the task listed: incident id/context, workflow
+  status, investigation plan, agent execution id references (UUIDs, not real
+  persisted rows — nothing in this milestone touches Postgres), per-branch results,
+  aggregated findings/evidence-id-refs/errors, hypotheses, overall confidence,
+  disagreement + reason, iteration count + configurable max, verification result,
+  recommended actions, approval status, final report, and errors. Deliberately *not*
+  a copy of the `app/db/models.py` schema — stub sub-models use different field names
+  than their eventual DB counterparts specifically so neither is mistaken for the
+  other (see ADR-020).
+- `backend/app/graph/nodes.py`: 12 deterministic stub node functions + 2 routing
+  functions (`route_after_aggregation`, `route_after_disagreement_gate`). No LLM
+  calls, no DB, no SPE access anywhere in this file.
+- `backend/app/graph/graph.py`: `build_graph()` wires the 12 nodes with real
+  structural parallelism (multiple `add_edge` calls fanning out from `triage` and
+  from `prepare_reinvestigation` into the 3 investigation nodes; multiple edges
+  fanning into `evidence_aggregation`) and 2 conditional edges. `run_incident_workflow()`
+  is a thin convenience wrapper since `.invoke()` returns a plain dict, not a typed
+  `IncidentState`.
+- `backend/app/graph/checkpoint.py`: `new_checkpointer()` wraps LangGraph's
+  `InMemorySaver` with an explicit allowlist of this module's own Pydantic/enum types
+  for its msgpack serializer — found and fixed a real (if minor) issue here: passing
+  `allowed_msgpack_modules=True` still emits a per-type "will be blocked in a future
+  version" warning by design (confirmed by reading the SDK source); only an explicit
+  `{(module, name), ...}` set silences it. No Redis (ADR-020).
+- **Bug found and fixed during manual smoke testing, before any test was written:**
+  the first working version had every investigation-branch node write to
+  `agent_execution_ids` as `[*state.agent_execution_ids, new_id]` (the full
+  accumulated list). Running the graph raised
+  `InvalidUpdateError: At key 'agent_execution_ids': Can receive only one value per
+  step` — LangGraph correctly rejected the 3 parallel branches' concurrent writes to
+  the same key with no merge strategy. Fixed by adding an
+  `Annotated[list[uuid.UUID], operator.add]` reducer to that one field (the only field
+  genuinely written by multiple parallel nodes in the same superstep) and changing
+  nodes to return only the new id(s), not the accumulated list.
+- Manually smoke-tested every routing path before writing formal tests (agreement,
+  disagreement-then-resolve, disagreement-until-bound, single/total branch failure,
+  checkpointing) to confirm the design worked end to end, then wrote 22 tests across 6
+  files codifying exactly those scenarios:
+  - `test_graph_construction.py` (3): all 12 expected nodes present; correct node
+    ordering on the agreement path (triage → parallel branches → linear tail);
+    ordering includes the reinvestigation loop on disagreement.
+  - `test_graph_execution.py` (4): end-to-end agreement path reaches `COMPLETE`;
+    full final-state shape (every field populated as expected); incident context
+    derivation from `raw_trigger`; `run_incident_workflow` returns a typed
+    `IncidentState`.
+  - `test_graph_investigation.py` (3): all 3 branches produce independent findings;
+    evidence aggregation collects one evidence id per successful branch; partial
+    aggregation when one branch fails.
+  - `test_graph_disagreement_loop.py` (5): agreement path never loops; disagreement
+    resolves within the bound; the loop is bounded under persistent disagreement;
+    the bound forces verification with an explicit unresolved/unconfirmed state;
+    the bound itself is configurable and respected at 0 and 3.
+  - `test_graph_failure_handling.py` (3): single branch failure doesn't corrupt state
+    or halt the graph; two branch failures still continue with partial evidence; all
+    branches failing is a terminal failure that skips RCA/verification/action-
+    planning/approval entirely but still produces a final report.
+  - `test_graph_checkpointing.py` (4): identical results with/without a checkpointer;
+    completed state retrievable from the checkpointer; checkpoint history records
+    every step; different threads don't share state.
+- Ran the graph test suite alone with **zero Docker containers running** (`docker
+  compose ps` showing nothing) to directly confirm no DB/external-service dependency,
+  then the full backend suite (Milestones 2–5) with Postgres up: **78 passed, 0
+  failed.**
+
+### Files changed
+- `backend/app/graph/__init__.py`, `state.py`, `nodes.py`, `graph.py`,
+  `checkpoint.py` (new)
+- `backend/tests/test_graph_construction.py`, `test_graph_execution.py`,
+  `test_graph_investigation.py`, `test_graph_disagreement_loop.py`,
+  `test_graph_failure_handling.py`, `test_graph_checkpointing.py` (new)
+- `backend/requirements.txt` (`langgraph==1.2.11` added)
+- `docs/ARCHITECTURE.md` (§3 implementation section added; top status line updated)
+- `docs/DECISIONS.md` (ADR-020 appended)
+- `docs/ROADMAP.md` (Milestone 5 marked COMPLETE with dated verification note)
+- `docs/DEVELOPMENT.md` (new "LangGraph orchestration skeleton" section; top status
+  line updated; 2 new Known issues entries)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/`:
+- Graph tests alone, Docker fully stopped: 22 passed, 0 failed.
+- Full suite (Postgres container running, Milestones 2–5 combined): **78 passed, 0
+  failed.**
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-020: stub-only skeleton with explicit test-control fields on `IncidentState`
+(`force_branch_failures`, `force_low_confidence_until_iteration`), never to be read
+by real future agents; in-memory checkpointing now, Redis deferred until a milestone
+actually needs cross-restart/long-lived resumption. Full rationale and alternatives
+considered in `docs/DECISIONS.md`.
+
+### Problems discovered
+- The `agent_execution_ids` concurrent-write conflict described above (real bug,
+  fixed before any test existed to catch it — caught by LangGraph's own
+  `InvalidUpdateError` during manual smoke testing).
+- The `InMemorySaver`/`JsonPlusSerializer` msgpack warning described above — `True`
+  does not mean "allow silently," it means "allow with a per-type deprecation
+  warning," confirmed by reading the library source rather than guessing.
+
+### Known issues
+- LangSmith tracing (a `langchain-core` transitive concern) is off by default and no
+  tracing env vars are set, but this was not independently verified with a
+  packet-level network monitor — see `docs/DEVELOPMENT.md` Known issues for the exact
+  caveat.
+- Checkpointed state is process-local only (`InMemorySaver`) — does not survive a
+  backend restart. Acceptable for this milestone; revisit if/when a real workflow run
+  needs to survive one (see ADR-020).
+- The two test-only control fields on `IncidentState` are real, permanent additions
+  to the state schema (not removed after this milestone) — they exist so future
+  sessions can keep testing routing logic deterministically even after real agents
+  are added in Milestone 6+. They must never be read by real agent code.
+- Carried over, untouched: native-Windows-Postgres port-5432 workaround (Session 2),
+  Next.js `npm audit` items (Session 1), no live-Gemini smoke test (Session 5).
+
+### Current project state
+Milestones 0–5 complete per `docs/ROADMAP.md`. Repo has three commits (`23ee188`
+Milestones 0–2, `b4bb43c` Milestone 3, `cc4a2ac` Milestone 4, as of this session's
+start). This session's Milestone 5 work (`backend/app/graph/` + 6 test files +
+dependency/doc updates) is **uncommitted**, per no explicit instruction to commit
+yet. No real agents, RAG, or frontend functionality exist. The backend still only
+exposes `GET /health` over HTTP — the graph is only reachable from Python code/tests,
+not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone
+5 work (review diff, confirm no secrets/generated files staged, conventional commit
+message), and/or (b) begin **Milestone 6: Incident Triage Agent**
+(`docs/ROADMAP.md`, Phase 1) — the first *real* agent: given a raw incident trigger,
+produce a validated `IncidentContext` using the real `LLMProvider` (Milestone 4)
+against a `MockProvider` in tests, replace `triage_node`'s stub body with this real
+logic (the graph shape itself should not need to change), and persist an
+`AgentExecution` row (Milestone 2's repository layer) for it. Do not start Milestone
+6, or any other milestone, unprompted.

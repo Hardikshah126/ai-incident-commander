@@ -1,0 +1,147 @@
+"""LangGraph state schema for the incident investigation workflow.
+
+This is workflow-execution state, not a copy of the persistence schema
+(backend/app/db/models.py). Once real agents exist (Milestone 6+) and
+actually persist Finding/Hypothesis/VerificationResult/etc. rows, this
+state should hold `*_ids: list[uuid.UUID]` referencing those rows instead
+of the *Stub types below -- the stub types exist only because nothing is
+persisted yet in this skeleton (see docs/DECISIONS.md ADR-020). Field
+names are deliberately different from the DB columns they'll eventually
+be replaced by (`summary` not `finding_text`, `source` not
+`evidence_source`, ...) so this is never mistaken for the real schema.
+"""
+
+import enum
+import operator
+import uuid
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class WorkflowStatus(str, enum.Enum):
+    TRIAGE = "TRIAGE"
+    INVESTIGATING = "INVESTIGATING"
+    ANALYZING = "ANALYZING"
+    VERIFYING = "VERIFYING"
+    PLANNING_ACTION = "PLANNING_ACTION"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    REPORTING = "REPORTING"
+    COMPLETE = "COMPLETE"
+    FAILED = "FAILED"
+
+
+class BranchStatus(str, enum.Enum):
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+
+
+class ApprovalStatus(str, enum.Enum):
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
+BranchName = Literal["logs", "metrics", "deployment"]
+
+
+class IncidentContextStub(BaseModel):
+    """Stand-in for the real triage output (Milestone 6's IncidentContext).
+    Deliberately minimal -- just enough for the skeleton's stub branches to
+    react to."""
+
+    service: str
+    severity: str = "unknown"
+
+
+class FindingStub(BaseModel):
+    source: BranchName
+    confidence: float
+    summary: str
+
+
+class BranchResult(BaseModel):
+    branch: BranchName
+    status: BranchStatus
+    finding: FindingStub | None = None
+    evidence_id: uuid.UUID | None = None
+    error: str | None = None
+
+
+class HypothesisStub(BaseModel):
+    summary: str
+    confidence: float
+
+
+class VerificationResultStub(BaseModel):
+    confirmed: bool
+    unresolved: bool = False
+    summary: str
+
+
+class ActionStub(BaseModel):
+    summary: str
+    risk: Literal["SAFE", "LOW", "MEDIUM", "HIGH"]
+
+
+class ReportStub(BaseModel):
+    summary: str
+
+
+class IncidentState(BaseModel):
+    """The full state threaded through the graph. Every node receives this
+    and returns a partial-update dict of only the fields it changes."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    # --- incident identifier/context ---
+    incident_id: uuid.UUID
+    raw_trigger: dict = Field(default_factory=dict)
+    incident_context: IncidentContextStub | None = None
+
+    # --- workflow status ---
+    status: WorkflowStatus = WorkflowStatus.TRIAGE
+
+    # --- investigation plan & agent execution references ---
+    investigation_plan: list[BranchName] = Field(default_factory=list)
+    # Annotated with a reducer: triage and all 3 parallel investigation
+    # branches each append their own execution id to this same field in
+    # the same superstep, which needs a merge strategy (not "last write
+    # wins") -- every other list field below is written by exactly one
+    # node, so none of them need one.
+    agent_execution_ids: Annotated[list[uuid.UUID], operator.add] = Field(default_factory=list)
+
+    # --- per-branch results (each branch owns its own field -- no
+    # concurrent-write conflicts during the parallel fan-out, no reducers
+    # needed) ---
+    logs_result: BranchResult | None = None
+    metrics_result: BranchResult | None = None
+    deployment_result: BranchResult | None = None
+
+    # --- aggregated evidence (written only by evidence_aggregation_node) ---
+    findings: list[FindingStub] = Field(default_factory=list)
+    evidence_ids: list[uuid.UUID] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+    # --- hypotheses / confidence / disagreement ---
+    hypotheses: list[HypothesisStub] = Field(default_factory=list)
+    overall_confidence: float | None = None
+    disagreement: bool = False
+    disagreement_reason: str | None = None
+
+    # --- bounded disagreement loop ---
+    investigation_iteration: int = 0
+    max_investigation_iterations: int = 2
+
+    # --- verification / action / approval / report ---
+    verification_result: VerificationResultStub | None = None
+    recommended_actions: list[ActionStub] = Field(default_factory=list)
+    approval_status: ApprovalStatus = ApprovalStatus.PENDING
+    final_report: ReportStub | None = None
+
+    # --- test-only deterministic controls ---
+    # Real branch failure/confidence conditions don't exist yet (no real
+    # agents until Milestone 6+); these let tests exercise every routing
+    # path deterministically without inventing fake "intelligence."
+    force_branch_failures: list[BranchName] = Field(default_factory=list)
+    force_low_confidence_until_iteration: int = 0

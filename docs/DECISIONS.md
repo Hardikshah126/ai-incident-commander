@@ -302,3 +302,38 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   implement whatever retry policy agents need, using this error taxonomy to decide
   per-error-type behavior — not by inspecting provider SDK internals, since none leak
   past `app/llm/`.
+
+## ADR-020: The graph skeleton is stub-only with explicit test-control fields; checkpointing is in-memory, not Redis
+- **Date:** 2026-08-17 (Milestone 5)
+- **Context:** Milestone 5 builds the LangGraph shape from `docs/ARCHITECTURE.md` §3
+  before any real agent exists. Two things needed a concrete decision: how stub nodes
+  produce controllable-but-deterministic behavior (success/failure, agreement/
+  disagreement) without real intelligence, and what checkpoint mechanism to use given
+  §5 lists Redis as a future LangGraph checkpointing backend.
+- **Alternatives considered:**
+  - Deriving stub success/failure/confidence from something incidental (e.g. hashing
+    the incident ID) instead of explicit fields — rejected: makes tests fragile and
+    unreadable (a test's intent — "assert the bounded loop stops" — should be visible
+    in its setup, not buried in what hash of what UUID happens to produce what
+    confidence).
+  - Redis-backed checkpointing now, since `docs/ARCHITECTURE.md` §5 mentions it —
+    rejected: no Redis client/connection exists anywhere in the codebase yet, and
+    Milestone 5's own task scope explicitly says not to add it unless required at
+    *this* milestone. Real checkpointing needs matter once a graph run can actually be
+    long-lived/interrupted by a real human-approval pause (Milestone 12) or a real
+    LLM call (Milestone 6+) — not for a stub graph that completes in milliseconds.
+- **Rationale:** `IncidentState` (`app/graph/state.py`) carries two fields that exist
+  only for this milestone's testability — `force_branch_failures: list[BranchName]`
+  and `force_low_confidence_until_iteration: int` — clearly named and commented as
+  test-only controls, not production fields real agents will read or write.
+  `app/graph/checkpoint.py`'s `new_checkpointer()` wraps LangGraph's built-in
+  `InMemorySaver`, process-local, no new infrastructure.
+- **Consequences:** Every routing path (agreement, disagreement-then-resolve,
+  disagreement-until-bound, single/partial/total branch failure) is deterministically
+  reachable from test setup alone — see `backend/tests/test_graph_*.py`. Checkpointed
+  state does not survive a process restart; if/when real agent runs need to survive a
+  backend restart or be resumable across a real human-approval wait, that requires a
+  new decision (likely Redis or Postgres-backed checkpointing) at the milestone that
+  actually needs it, not now. The two test-control fields must not be read by any
+  future real agent implementation — they exist solely to make this skeleton's control
+  flow exercisable.

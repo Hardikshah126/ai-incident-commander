@@ -1,11 +1,12 @@
 # ARCHITECTURE.md — AI Incident Commander
 
 **Status: partially implemented.** §5 (persistence model, Milestone 2), §8 (Simulated
-Production Environment, Milestone 3), and §6 (LLM provider abstraction, Milestone 4)
-are implemented — see `docs/ROADMAP.md` for what's built vs. still target-only. §3–4
-(agent graph) remain the *target* architecture that later milestones must converge on.
-Update this file only when the actual architecture changes, per the Session End
-Protocol in `CLAUDE.md`.
+Production Environment, Milestone 3), §6 (LLM provider abstraction, Milestone 4), and
+§3 (agent graph *skeleton* — stub nodes only, Milestone 5) are implemented — see
+`docs/ROADMAP.md` for what's built vs. still target-only. §4 (real agent
+responsibilities/reasoning) remains the *target* architecture that Milestone 6+ must
+converge on. Update this file only when the actual architecture changes, per the
+Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -101,6 +102,12 @@ Redis layer can be wiped without losing the audit trail.
 
 ## 3. Agent graph (LangGraph)
 
+**Status: skeleton implemented at Milestone 5** (`backend/app/graph/`) — the graph
+shape, state schema, parallel fan-out/fan-in, bounded disagreement loop, failure
+handling, and checkpointing below are real. Every node is a deterministic stub with no
+LLM calls and no SPE/database access; real agent reasoning replaces node *bodies* only,
+starting Milestone 6 — the graph shape itself is not expected to change much.
+
 ```
         ┌────────────────┐
         │ Incident Triage │
@@ -149,6 +156,58 @@ State schema (LangGraph state object) carries: incident ID, incident context, ev
 collected so far, findings so far, hypotheses so far, retry/loop counters (to bound the
 disagreement loop), and the current node's structured output. All of this is a Pydantic
 model, not a free-form dict.
+
+### Implementation (Milestone 5)
+
+**Nodes** (`app/graph/nodes.py`), matching the diagram above 1:1, plus one loop-support
+node: `triage`, `logs_investigation` / `metrics_investigation` /
+`deployment_investigation` (structurally parallel — each is its own node with its own
+incoming/outgoing edges, not a loop inside one node), `evidence_aggregation`, `rca`,
+`disagreement_gate`, `prepare_reinvestigation` (increments the iteration counter and
+re-triggers the 3 investigation nodes — the "route back to investigation agents" arrow
+in the diagram), `verification`, `action_planning`, `human_approval`, `final_report`.
+
+**State** (`IncidentState`, `app/graph/state.py`) is workflow-execution state, not a
+copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. Where §5 already
+has durable tables, the intent is for state to hold `*_ids: list[UUID]` references
+once real agents persist real rows (Milestone 6+); until then, stub sub-models
+(`FindingStub`, `HypothesisStub`, `VerificationResultStub`, `ActionStub`, `ReportStub`)
+stand in, deliberately field-named differently from their DB counterparts (`summary`
+not `finding_text`, `source` not `evidence_source`, ...) so neither is ever mistaken
+for the other. `agent_execution_ids` is the one field with a reducer
+(`Annotated[list[UUID], operator.add]`) — it's the only field genuinely written by
+multiple parallel nodes in the same superstep; every other list field is written by
+exactly one node, so no other reducers are needed.
+
+**Bounded disagreement loop:** `disagreement_gate` is deterministic — disagreement is
+declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
+`overall_confidence >= CONFIDENCE_THRESHOLD` (0.7). `investigation_iteration` starts
+at 0 (the initial pass) and increments by 1 each time `prepare_reinvestigation` fires;
+the routing function force-proceeds to `verification` once
+`investigation_iteration >= max_investigation_iterations` (default 2 — i.e. up to 2
+retries, 3 investigation passes total), regardless of whether disagreement resolved,
+and `verification` records this explicitly (`unresolved=True`, `confirmed=False`, a
+summary naming the unresolved disagreement) rather than silently proceeding as if
+verified.
+
+**Failure handling:** each investigation branch reports its own
+`BranchResult(status=SUCCEEDED|FAILED, ...)`; `evidence_aggregation` reads all three
+and aggregates whatever succeeded. Zero successful findings is a *terminal* failure
+(`status=FAILED`, routes straight to `final_report`, skipping RCA/verification/
+action-planning/approval entirely); one or two failed branches is *partial* — the
+graph continues with the reduced evidence set like any other disagreement-eligible
+state.
+
+**Checkpointing:** `app/graph/checkpoint.py`'s `new_checkpointer()` — LangGraph's
+built-in `InMemorySaver`, process-local only. No Redis (see ADR-020); Redis-backed
+checkpointing remains a documented future option in §5's Redis usage list, not
+implemented until a milestone actually needs cross-restart/long-lived resumption.
+
+**Boundaries:** `app/graph/` imports nothing from `app/db/`, `app/repositories/`,
+`app/llm/`, or `app/spe/` — it orchestrates, and has no implementation details of its
+own to leak. Real agents (Milestone 6+) will call into those from inside node bodies;
+the graph shape and state contract here are not expected to change to accommodate
+that.
 
 ---
 

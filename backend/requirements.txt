@@ -7,3 +7,4 @@ alembic==1.13.3
 psycopg2-binary==2.9.12
 pgvector==0.3.6
 google-genai==1.75.0
+langgraph==1.2.11

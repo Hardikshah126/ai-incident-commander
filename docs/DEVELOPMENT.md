@@ -1,14 +1,16 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestones 1–4 complete.** A Docker Compose stack (Postgres with pgvector,
+**Status: Milestones 1–5 complete.** A Docker Compose stack (Postgres with pgvector,
 Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
 build and run end to end. The backend has a full data model, Alembic migrations, and a
 repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
 integration tests, a deterministic, in-memory Simulated Production Environment (§8)
-for the N+1-query scenario, and a provider-agnostic LLM boundary (§6) with a Gemini
+for the N+1-query scenario, a provider-agnostic LLM boundary (§6) with a Gemini
 implementation and a deterministic, network-free `MockProvider` (the default — the
-whole project runs at ₹0 with zero Gemini configuration). No agents or LangGraph
-orchestration exist yet — see `docs/ROADMAP.md` for what Milestone 5 onward adds.
+whole project runs at ₹0 with zero Gemini configuration), and a LangGraph
+orchestration skeleton (§3) with stub nodes proving the workflow shape — including the
+bounded disagreement loop — works before any real agent reasoning exists. No real
+agents exist yet — see `docs/ROADMAP.md` for what Milestone 6 onward adds.
 
 ---
 
@@ -358,6 +360,39 @@ gitignored `.env` — `.env.example` only ever has placeholder/blank values.
 
 ---
 
+## LangGraph orchestration skeleton
+
+`backend/app/graph/` — see `docs/ARCHITECTURE.md` §3 for the full graph shape, state
+schema, loop-bound semantics, and checkpointing approach. No database, no network, no
+Gemini required to build or run the graph.
+
+Run just the graph tests (no Docker needed):
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py -v
+```
+
+Manually run the graph and inspect the result:
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+python -c "import uuid; from app.graph import run_incident_workflow, IncidentState; r = run_incident_workflow(IncidentState(incident_id=uuid.uuid4(), raw_trigger={'service': 'checkout-service'})); print(r.status); print(r.final_report.summary)"
+```
+
+Force specific routing paths via the test-only control fields on `IncidentState`
+(`app/graph/state.py` — real agents will never read these, they exist only because no
+real agent produces real confidence/failures yet):
+
+```python
+IncidentState(incident_id=..., raw_trigger={...}, force_branch_failures=["deployment"])
+IncidentState(incident_id=..., raw_trigger={...}, force_low_confidence_until_iteration=1)
+```
+
+---
+
 ## Running the frontend locally without Docker
 
 ```powershell
@@ -392,3 +427,10 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   by timing repeated constructions after the SDK is already imported). Noticeable
   across `test_llm_gemini_provider.py`'s ~10 provider constructions (whole file still
   runs in a few seconds) but not worth optimizing at this milestone's scale.
+- `langgraph`'s dependency chain pulls in `langchain-core` and `langsmith` (LangGraph
+  is built on langchain-core's primitives; no LangChain chain/agent abstractions are
+  used anywhere in this repo). LangSmith tracing requires an explicit opt-in
+  (`LANGCHAIN_TRACING_V2`/`LANGSMITH_API_KEY`, neither set here) and is documented as
+  off by default — graph tests were not run under a packet-level network monitor to
+  independently verify zero outbound calls, only confirmed by running with zero Docker
+  containers up and the expected/default (untraced) configuration.

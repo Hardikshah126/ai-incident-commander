@@ -151,7 +151,7 @@ MVP = Phase 0 + Phase 1 milestones below.
 ## Phase 1 — MVP agent pipeline (single scenario, end to end)
 
 ### Milestone 5: LangGraph orchestration skeleton
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Objective:** The graph shape from `docs/ARCHITECTURE.md` §3 wired up with stub
   nodes (pass-through, no real LLM calls yet) so the control flow — including the
   disagreement-loop routing — is provably correct before any agent has real logic.
@@ -159,6 +159,20 @@ MVP = Phase 0 + Phase 1 milestones below.
 - **Acceptance criteria:** graph executes start-to-finish with stub nodes; a forced
   "disagreement" stub input correctly routes back to investigation instead of
   proceeding, with a bounded retry count.
+- **Verified 2026-08-17:** `backend/app/graph/` — 12 nodes (`docs/ARCHITECTURE.md` §3
+  implementation section has the full list), `IncidentState` Pydantic state schema,
+  structurally parallel investigation fan-out/fan-in (3 independent branches, one
+  reducer where genuinely needed for concurrent writes), a bounded disagreement loop
+  (deterministic gate, configurable `max_investigation_iterations`, explicit
+  "unresolved disagreement" verification state at the bound), branch-level and
+  terminal failure handling, and in-memory checkpointing (`new_checkpointer()`,
+  LangGraph's `InMemorySaver`, no Redis — ADR-020). 22 new tests, all passing with
+  **zero** Docker containers running and **zero** network access: construction, node
+  ordering (including the reinvestigation loop), agreement/disagreement/bounded-loop/
+  max-iteration paths, parallel branch independence, partial/terminal evidence
+  aggregation, single/partial/total branch failure, final state shape, and
+  checkpoint persistence/isolation-by-thread. Full backend suite (Milestones 2–5): 78
+  passed, 0 failed.
 
 ### Milestone 6: Incident Triage Agent
 - **Status:** NOT_STARTED

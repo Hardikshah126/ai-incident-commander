@@ -1,0 +1,208 @@
+# ROADMAP.md — AI Incident Commander
+
+Statuses: `NOT_STARTED` · `IN_PROGRESS` · `BLOCKED` · `COMPLETE`
+
+Do not mark a milestone `COMPLETE` unless its acceptance criteria are actually met and
+tests pass. Update statuses as part of every Session End Protocol.
+
+---
+
+## MVP definition
+
+The smallest slice that proves the core value proposition end-to-end:
+
+> One scenario (N+1 database query), triggered via API, investigated by the real agent
+> graph (real Gemini calls, mockable for tests), producing persisted evidence,
+> findings, a hypothesis, a verification result, a risk-tagged recommended action, a
+> human approval gate, and a final auditable incident report — all readable back from
+> Postgres after the process restarts.
+
+Explicitly out of scope for MVP: polished frontend, full observability stack (Otel/
+Prometheus/Loki/Grafana), all 5 scenarios, RAG/runbook knowledge base. Those are
+Phase 2+.
+
+MVP = Phase 0 + Phase 1 milestones below.
+
+---
+
+## Phase 0 — Foundation
+
+### Milestone 0: Documentation & repository bootstrap
+- **Status:** COMPLETE
+- **Objective:** Establish persistent project instructions and continuity docs before
+  any implementation.
+- **Scope:** `CLAUDE.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`,
+  `docs/DECISIONS.md`, `docs/DEVELOPMENT.md`, `docs/SESSION_LOG.md`, `.gitignore`,
+  local Python `.venv`.
+- **Dependencies:** none.
+- **Acceptance criteria:** all six docs exist and reflect the agreed direction; repo is
+  git-initialized; `.venv/` exists, is gitignored, and installs nothing globally.
+
+### Milestone 1: Local dev environment skeleton
+- **Status:** COMPLETE
+- **Objective:** A `docker compose up` that brings up empty-but-real Postgres and
+  Redis, a FastAPI backend skeleton with a `/health` endpoint, and a Next.js frontend
+  skeleton — nothing functional yet, just a provably working local environment.
+- **Scope:** `docker-compose.yml`; `backend/` FastAPI app skeleton using the `.venv`
+  from Milestone 0 with a pinned `requirements.txt`/`pyproject.toml`; `frontend/`
+  Next.js + TS + Tailwind + shadcn/ui skeleton; environment variable convention
+  (`.env.example`).
+- **Dependencies:** Milestone 0.
+- **Acceptance criteria:** `docker compose up` succeeds; backend `/health` returns 200;
+  frontend dev server renders a placeholder page; backend runs against `.venv`
+  locally without Docker too, for fast iteration.
+- **Verified 2026-08-17:** `docker compose up -d --build` brings up `postgres`
+  (`pgvector/pgvector:pg16`), `redis:7-alpine`, `backend`, and `frontend`; confirmed
+  `GET /health` → `{"status":"ok"}`, `GET /` (frontend) → 200, `pg_isready` succeeds,
+  `redis-cli ping` → `PONG`. Backend also verified running directly against `.venv`
+  (no Docker) with `pytest -v` passing (1/1). Frontend also verified with
+  `npm run build` (type-checked) and `npm run dev` locally. Postgres image chosen as
+  `pgvector/pgvector:pg16` (not plain `postgres`) so Milestone 2's pgvector extension
+  requirement doesn't force a later image swap — the extension itself is not enabled
+  or used yet.
+
+### Milestone 2: Core data model & persistence layer
+- **Status:** NOT_STARTED
+- **Objective:** SQLAlchemy models + Alembic migrations for every table in
+  `docs/ARCHITECTURE.md` §5.
+- **Scope:** models, migrations, a thin repository/DAO layer, pgvector extension
+  enabled.
+- **Dependencies:** Milestone 1.
+- **Acceptance criteria:** migrations apply cleanly to a fresh Postgres container;
+  round-trip create/read tests pass for every table via pytest against real Postgres
+  (not mocked).
+
+### Milestone 3: Simulated Production Environment — scenario 1 (N+1 query)
+- **Status:** NOT_STARTED
+- **Objective:** A scenario generator producing correlated, internally-consistent logs,
+  metrics, and deployment events for a single N+1-query incident.
+- **Scope:** SPE module with a tool-call-style internal API (`query_logs`,
+  `query_metrics`, `query_deployments`) that agents will later call; one scenario only.
+- **Dependencies:** Milestone 1.
+- **Acceptance criteria:** given a scenario seed, output is deterministic and
+  reproducible; a human reviewing the generated logs/metrics/deploy data can identify
+  the injected root cause without being told what it is.
+
+### Milestone 4: LLM provider abstraction
+- **Status:** NOT_STARTED
+- **Objective:** `LLMProvider` interface with a Gemini implementation and a
+  deterministic `MockProvider`.
+- **Scope:** interface, Gemini adapter (free-tier API key via env var), mock adapter,
+  structured-output enforcement (Pydantic schema in, validated instance out, retry on
+  malformed output).
+- **Dependencies:** Milestone 1.
+- **Acceptance criteria:** unit tests run entirely against `MockProvider` with no
+  network access; a manual smoke test against real Gemini succeeds for one prompt.
+
+---
+
+## Phase 1 — MVP agent pipeline (single scenario, end to end)
+
+### Milestone 5: LangGraph orchestration skeleton
+- **Status:** NOT_STARTED
+- **Objective:** The graph shape from `docs/ARCHITECTURE.md` §3 wired up with stub
+  nodes (pass-through, no real LLM calls yet) so the control flow — including the
+  disagreement-loop routing — is provably correct before any agent has real logic.
+- **Dependencies:** Milestones 2, 4.
+- **Acceptance criteria:** graph executes start-to-finish with stub nodes; a forced
+  "disagreement" stub input correctly routes back to investigation instead of
+  proceeding, with a bounded retry count.
+
+### Milestone 6: Incident Triage Agent
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 5.
+- **Acceptance criteria:** given a raw incident trigger, produces a validated
+  `IncidentContext`; persisted `AgentExecution` row exists; tested against
+  `MockProvider`.
+
+### Milestone 7: Logs, Metrics, Deployment Investigation Agents
+- **Status:** NOT_STARTED
+- **Objective:** Implement all three investigation agents against the Milestone 3 SPE
+  scenario, each producing structured `Finding[]`.
+- **Dependencies:** Milestones 3, 5, 6.
+- **Acceptance criteria:** each agent, run against the N+1 scenario, produces at least
+  one finding whose evidence traces back to the real SPE-generated data; all three
+  tested against `MockProvider` plus one live-Gemini smoke test.
+
+### Milestone 8: Evidence aggregation & Root Cause Analysis Agent
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 7.
+- **Acceptance criteria:** produces one or more persisted `Hypothesis` records with
+  confidence and evidence linkage; a synthetic "conflicting findings" test case is
+  handled without crashing.
+
+### Milestone 9: Disagreement/confidence gate + bounded re-investigation loop
+- **Status:** NOT_STARTED
+- **Objective:** Deterministic logic (not an LLM) that decides proceed-vs-loop-back.
+- **Dependencies:** Milestone 8.
+- **Acceptance criteria:** unit-testable in isolation from any LLM; loop is provably
+  bounded (max iterations enforced); a real run on the N+1 scenario reaches
+  verification without hitting the bound.
+
+### Milestone 10: Verification Agent
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 9.
+- **Acceptance criteria:** produces a persisted `VerificationResult`; can both confirm
+  and (in a constructed test case) refute a hypothesis.
+
+### Milestone 11: Action Planner + risk tagging
+- **Status:** NOT_STARTED
+- **Objective:** Deterministic rule table mapping verified root causes to candidate
+  actions with risk levels.
+- **Dependencies:** Milestone 10.
+- **Acceptance criteria:** no LLM call in this component; unit tests cover the rule
+  table directly; N+1 scenario yields a sensible recommended action.
+
+### Milestone 12: Human approval workflow
+- **Status:** NOT_STARTED
+- **Objective:** API + state machine gating any action above `SAFE` risk on an explicit
+  `Approval` record.
+- **Dependencies:** Milestone 11.
+- **Acceptance criteria:** an unapproved risky action cannot transition to "executed";
+  approval/rejection is persisted with actor and timestamp.
+
+### Milestone 13: Incident report generation
+- **Status:** NOT_STARTED
+- **Objective:** LLM-assisted natural-language report layered over already-persisted
+  structured state; persisted as the final artifact.
+- **Dependencies:** Milestone 12.
+- **Acceptance criteria:** report answers all ten questions listed in the project brief
+  (what/when/which service/evidence/hypotheses considered/why preferred/contradicting
+  evidence/confidence/recommended action/why safe-or-risky) traceably from persisted
+  data — **MVP complete at this point.**
+
+---
+
+## Phase 2 — Breadth & interface
+
+### Milestone 14: Remaining scenarios (memory leak, external API slowdown, bad config, slow query)
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 13.
+
+### Milestone 15: FastAPI REST + WebSocket surface for the frontend
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 13.
+
+### Milestone 16: Next.js frontend (incident dashboard, agent trace viewer, approval UI)
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 15.
+
+### Milestone 17: pgvector RAG (operational runbook knowledge base)
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 13.
+
+---
+
+## Phase 3 — Polish & demo readiness
+
+### Milestone 18: Observability integration (OTel + Prometheus + Loki + Grafana) for the app itself
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 15.
+
+### Milestone 19: CI (GitHub Actions) — lint, type-check, mock-provider test suite
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 5 (can start earlier in practice, sequenced late here for prioritization).
+
+### Milestone 20: Demo polish — seed scenarios, walkthrough script, README
+- **Status:** NOT_STARTED
+- **Dependencies:** Milestone 16.

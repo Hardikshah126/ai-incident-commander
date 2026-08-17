@@ -1,0 +1,182 @@
+# DECISIONS.md — AI Incident Commander
+
+Architecture Decision Records. Append new decisions at the bottom; never edit history —
+if a decision is superseded, record a new ADR that says so and cross-reference it.
+
+---
+
+## ADR-001: Gemini as initial LLM provider, behind a provider abstraction
+- **Date:** 2026-08-17
+- **Context:** Need an LLM for hypothesis generation, evidence interpretation, and
+  report writing, within a ₹0 budget.
+- **Alternatives considered:** OpenAI API (paid, no meaningful free tier), local
+  open-weight models via Ollama (no API cost but heavier local resource footprint and
+  weaker structured-output reliability for this use case).
+- **Rationale:** Gemini has a usable free tier and strong structured-output support.
+  Wrapping it behind an `LLMProvider` interface avoids lock-in and satisfies the
+  "provider abstraction so another LLM can be added later" requirement.
+- **Consequences:** Free-tier rate limits are a real constraint on demo/test design
+  (see risks in the Milestone 0 session log entry). All tests must run against a mock
+  implementation, never live Gemini, to stay fast and free.
+
+## ADR-002: LangGraph for agent orchestration
+- **Date:** 2026-08-17
+- **Context:** Need controlled, stateful, branchable multi-agent orchestration
+  including a bounded re-investigation loop on disagreement.
+- **Alternatives considered:** Hand-rolled orchestration (full control, more code to
+  maintain and test); other agent frameworks (less alignment with the "structured,
+  auditable state machine" requirement).
+- **Rationale:** LangGraph's explicit state graph model maps directly onto the required
+  agent graph (§3 of ARCHITECTURE.md), including conditional routing for the
+  disagreement gate, and integrates with Postgres/Redis for checkpointing.
+- **Consequences:** Adds a framework dependency; graph shape and state schema become a
+  first-class design artifact that must stay in sync with ARCHITECTURE.md.
+
+## ADR-003: PostgreSQL as sole source of truth; Redis strictly transient
+- **Date:** 2026-08-17
+- **Context:** Auditability requires every incident's full investigation to be
+  replayable after a restart.
+- **Alternatives considered:** Redis as primary store for speed (rejected — violates
+  the durability/auditability requirement); event-sourced log as source of truth
+  (rejected as unnecessary complexity for this project's scope).
+- **Rationale:** Postgres gives durable, queryable, relational storage for the audit
+  trail; Redis is used only where its properties (pub/sub, ephemeral cache, fast
+  checkpointing) are actually needed, never as the only copy of important data.
+- **Consequences:** Every "live" state update path must also have a Postgres write;
+  Redis can be flushed at any time without data loss, which should be tested.
+
+## ADR-004: Simulated Production Environment instead of real infrastructure
+- **Date:** 2026-08-17
+- **Context:** This is not a real production platform; incidents must still look and
+  feel realistic to investigate.
+- **Alternatives considered:** Standing up real toy services and inducing real failures
+  (rejected — real infra cost/complexity for no added investigative realism, given the
+  agents only ever see logs/metrics/deploy-event data, not the underlying service).
+- **Rationale:** A deterministic, seedable scenario generator produces realistic,
+  internally-correlated evidence without needing real infrastructure, and makes
+  scenarios reproducible for testing and demos.
+- **Consequences:** Scenario generator design quality directly determines how
+  convincing and how "investigable" incidents are — this is a real engineering task,
+  not a stub.
+
+## ADR-005: Action Planner is deterministic code, not an LLM agent
+- **Date:** 2026-08-17
+- **Context:** Mapping a verified root cause to a remediation action with a risk level
+  is a bounded, rule-shaped decision.
+- **Alternatives considered:** LLM-based action planning (rejected — violates the
+  "deterministic code over LLM reasoning" principle for exactly this kind of bounded
+  decision, and makes risk-level assignment unauditable/non-reproducible).
+- **Rationale:** A rule table keyed on root-cause category is simpler, fully testable,
+  reproducible, and avoids a safety-relevant decision depending on model sampling.
+- **Consequences:** New root-cause categories require a rule-table update, not a prompt
+  change — treated as a normal code change with tests.
+
+## ADR-006: Structured Pydantic outputs are mandatory at every agent boundary
+- **Date:** 2026-08-17
+- **Context:** Raw LLM output must never be trusted application state.
+- **Alternatives considered:** Prose output parsed ad hoc downstream (rejected —
+  fragile, unauditable, violates the evidence-over-assertions principle).
+- **Rationale:** Every agent call target is a Pydantic schema; malformed output is
+  retried or rejected, never silently coerced.
+- **Consequences:** Slightly more prompt engineering effort per agent up front; much
+  higher reliability and testability downstream.
+
+## ADR-007: No autonomous destructive actions — human approval required, simulated execution only
+- **Date:** 2026-08-17
+- **Context:** Safety requirement from the project brief.
+- **Rationale:** Any action above `SAFE` risk requires a persisted `Approval` record
+  before it can transition to "executed"; "executed" itself is simulated, not a real
+  production action, for the lifetime of this project.
+- **Consequences:** No integration with real infrastructure control planes is in scope;
+  if this project ever grows real-action capability, that is a new decision requiring
+  explicit approval, not an incremental extension of the simulated path.
+
+## ADR-008: pgvector for RAG instead of a standalone vector database
+- **Date:** 2026-08-17
+- **Context:** RAG is wanted for operational-knowledge (runbook) retrieval, within a
+  ₹0 budget and a "don't over-engineer" constraint.
+- **Alternatives considered:** Standalone vector DB (Pinecone/Weaviate/etc.) — rejected,
+  paid or adds an extra service for no real benefit at this scale.
+- **Rationale:** pgvector runs inside the existing Postgres instance, keeping the infra
+  footprint minimal while still delivering real retrieval-augmented generation.
+- **Consequences:** RAG scope is deliberately kept small (Milestone 17, Phase 2) —
+  runbook knowledge only, not a general document store.
+
+## ADR-009: Docker Compose only — no cloud infrastructure
+- **Date:** 2026-08-17
+- **Context:** ₹0 budget constraint; must be runnable entirely locally.
+- **Rationale:** Every service in the stack (Postgres, Redis, backend, frontend,
+  observability stack) runs as a Docker Compose service; free-tier LLM API calls are
+  the only external dependency.
+- **Consequences:** CI (GitHub Actions) must either run against `MockProvider` only, or
+  spin up the Compose stack within free CI minutes — this tradeoff is an open decision,
+  see "Open Questions" below.
+
+## ADR-010: CI runs against `MockProvider` only; no Docker Compose integration tests in CI initially
+- **Date:** 2026-08-17
+- **Context:** Resolves open question #1. GitHub Actions minutes and CI runtime are a
+  real constraint under the ₹0 budget, and integration tests requiring a live Postgres
+  (Milestone 2+) add setup time and flakiness risk to every CI run.
+- **Alternatives considered:** Full Docker Compose stack in CI from the start
+  (rejected for now — slower, more brittle, not needed to validate agent/orchestration
+  logic, which is designed to be testable against mocks per `CLAUDE.md` §10).
+- **Rationale:** Unit and orchestration tests against `MockProvider` cover the large
+  majority of logic (graph routing, deterministic gates, structured-output validation)
+  without any external dependency. Compose-based integration tests remain valuable but
+  are not required to gate every commit.
+- **Consequences:** Milestone 19 (CI) scopes to lint + type-check + mock-provider test
+  suite only. Docker Compose integration tests may be added to CI later as a separate,
+  explicitly-scoped change if they prove useful — not implied or scheduled by this
+  decision.
+
+## ADR-011: Local sentence-transformers embeddings for pgvector RAG; no paid/hosted embedding API
+- **Date:** 2026-08-17
+- **Context:** Resolves open question #2. Milestone 17 (RAG) needs an embedding source
+  for the runbook knowledge base within the ₹0 budget.
+- **Alternatives considered:** Gemini embeddings API (rejected — adds a second
+  free-tier rate limit to manage on top of Gemini generation calls, for a component
+  that's easy to run fully locally instead).
+- **Rationale:** `sentence-transformers` runs entirely locally, has no API cost or rate
+  limit, and is sufficient quality for runbook-snippet retrieval at this project's
+  scale.
+- **Consequences:** Adds a local model-weights download and a heavier Python dependency
+  to the backend at Milestone 17 only (not needed before then). No network dependency
+  at query time once weights are cached.
+
+## ADR-012: Single-user local demo — no multi-user authentication in the MVP
+- **Date:** 2026-08-17
+- **Context:** Resolves open question #3. The project brief lists "authentication" and
+  "action authorization" as deterministic-code concerns, which raised the question of
+  whether a real auth layer is in scope.
+- **Alternatives considered:** Minimal login/session auth layer (rejected for MVP —
+  adds a full slice of unrelated product surface with no bearing on the agent
+  orchestration and evidence-based reasoning this project exists to demonstrate).
+- **Rationale:** This is a single-operator local demo. "Action authorization" is still
+  implemented as deterministic code (the human-approval gate on risky actions,
+  Milestone 12) — it's just not layered under a multi-user login system.
+- **Consequences:** No user accounts, sessions, or login UI anywhere in the MVP. If
+  multi-user support is ever wanted, it is a new decision and a new milestone, not an
+  incremental extension of Milestone 12's approval gate.
+
+## ADR-013: Repository is public
+- **Date:** 2026-08-17
+- **Context:** Resolves open question #4 — this is a resume-grade project.
+- **Rationale:** Public visibility is required for the project to serve its resume
+  purpose.
+- **Consequences:** No secrets, API keys, or credentials may ever be committed —
+  `.env.example` documents required variables with placeholder values only; real
+  values stay in a local, gitignored `.env`.
+
+## ADR-014: Frontend work begins after the Phase 1 backend/agent MVP is solid
+- **Date:** 2026-08-17
+- **Context:** Resolves open question #5.
+- **Alternatives considered:** Building the frontend early for incremental visual
+  demo-ability (rejected — would pull focus from the harder, more resume-relevant
+  agent orchestration and evidence/persistence work during Phase 1, and risks building
+  UI against an API surface that's still shifting).
+- **Rationale:** `docs/ROADMAP.md`'s existing sequencing (frontend real functionality
+  at Milestone 16, after Milestone 13's MVP) already reflected this; this decision
+  makes it explicit and settled rather than an open question.
+- **Consequences:** Milestone 1's frontend work stays a minimal, non-functional
+  skeleton (proves the toolchain runs) — no incremental feature-building on the
+  frontend is in scope until Phase 2.

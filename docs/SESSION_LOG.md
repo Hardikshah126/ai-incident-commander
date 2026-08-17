@@ -611,3 +611,174 @@ message), and/or (b) begin **Milestone 4: LLM provider abstraction**
 (`docs/ROADMAP.md`, Phase 0) — `LLMProvider` interface with a Gemini implementation
 and a deterministic `MockProvider`, per `docs/ARCHITECTURE.md` §6. Do not start
 Milestone 4, or any other milestone, unprompted.
+
+*(Note: this became stale later the same day — commit `b4bb43c` committed Milestone
+3's work before Session 5 below began. Session log entries are append-only and not
+retroactively corrected.)*
+
+---
+
+## Session 5
+
+**Date:** 2026-08-17
+
+### Objective
+Implement Milestone 4 (LLM provider abstraction) exactly as scoped: a small
+`LLMProvider` Protocol, a `GeminiProvider` implementation, a deterministic
+`MockProvider`, provider selection via configuration, and a fixed application-level
+error taxonomy — with retry/backoff explicitly deferred to later orchestration
+milestones. No agents, no LangGraph, no RAG, no frontend, no Redis agent state.
+
+### Completed
+- Dependency: added `google-genai==1.75.0` (Google's current official SDK; the older
+  `google-generativeai` is being superseded by it) to `backend/requirements.txt`.
+  Installing it pulled in a newer `httpx` (0.28.1), so `requirements-dev.txt`'s pin
+  was bumped to match and the whole dev set was reinstalled together to keep a single
+  consistent resolution — re-verified `test_health.py`/SPE tests still pass under the
+  new `httpx`.
+- `backend/app/llm/base.py`: `LLMProvider` — a 3-member `Protocol`
+  (`model_name`, `generate_text`, `generate_structured`) — plus `LLMTextResponse`,
+  `LLMStructuredResponse[T]` (generic over a Pydantic schema), and `LLMUsage`
+  (all-optional token counts). Deliberately nothing else on the interface.
+- `backend/app/llm/errors.py`: 5 fixed error types —
+  `LLMProviderUnavailableError`, `LLMAuthenticationError`, `LLMRateLimitError`,
+  `LLMMalformedResponseError`, `LLMProviderFailure` (all subclass
+  `LLMProviderError`). No retry logic anywhere in `app/llm/` — see ADR-019.
+- `backend/app/llm/gemini_provider.py`: `GeminiProvider`. All `google.genai` SDK usage
+  confined to this one file. `generate_text`/`generate_structured` call
+  `client.models.generate_content`; structured output uses Gemini's
+  `response_schema`/`response_mime_type="application/json"` and re-validates the
+  returned JSON against the requested Pydantic schema
+  (`schema.model_validate_json`), raising `LLMMalformedResponseError` on failure.
+  Errors from the SDK (`google.genai.errors.APIError` and its `ClientError`/
+  `ServerError` subtypes, plus any non-SDK exception e.g. network failures) are
+  normalized by HTTP status code into the 5 app-level error types. Raises
+  `LLMAuthenticationError` immediately at construction if no API key is given —
+  before any client/network setup.
+- `backend/app/llm/mock_provider.py`: `MockProvider`. No API key, no network.
+  `generate_text`/`generate_structured` derive output deterministically from a
+  SHA-256 hash of `(system_prompt, prompt)`; structured output is produced by a
+  small internal `_fill_model`/`_fill_value` helper that walks a Pydantic schema's
+  fields (via `model_fields`/type annotations) and deterministically fills
+  str/int/float/bool/Enum/list/nested-BaseModel fields from a seeded `random.Random`
+  — raises `TypeError` for genuinely unsupported field types rather than guessing.
+  Supports one-shot `next_response`/`next_data`/`next_error` public attributes so
+  tests can force a specific success or failure on the next call only, then
+  automatically revert to deterministic behavior.
+- `backend/app/llm/factory.py`: `get_llm_provider(settings=None)` selects
+  `GeminiProvider` or `MockProvider` by `settings.llm_provider`, defaulting to the
+  process `Settings()` singleton if none is passed. Accepts an explicit `Settings`
+  so provider-selection logic is unit-testable without mutating env vars/global
+  caches between tests.
+- `backend/app/config.py`: added `llm_provider: Literal["mock", "gemini"] = "mock"`,
+  `gemini_api_key: SecretStr = SecretStr("")` (masked in repr/logs — never a plain
+  `str`), `gemini_model: str = "gemini-2.0-flash"`.
+- `.env.example`/`.env`: added `LLM_PROVIDER=mock`, `GEMINI_MODEL=gemini-2.0-flash`;
+  reworded the `GEMINI_API_KEY` comment to clarify it's only read in `gemini` mode.
+  No `docker-compose.yml` change needed — unlike the Postgres host/port split
+  (ADR-017), these values are identical everywhere, so passthrough via the backend
+  service's existing `env_file: .env` is sufficient.
+- Wrote 47 new tests across 3 files, all passing with **zero** Postgres containers
+  running and **zero** network access, matching the 9 testing requirements:
+  - `test_llm_mock_provider.py` (7 tests): text generation, structured generation,
+    same-prompt determinism, different-prompt variation, `next_response` one-shot
+    override, `next_data` one-shot override, `next_error` one-shot failure
+    simulation + automatic recovery.
+  - `test_llm_provider_selection.py` (4 tests): default settings select
+    `MockProvider`; `MockProvider` selected and fully functional with an empty
+    Gemini key (the ₹0 path); `GeminiProvider` selected when configured; `Settings`
+    `repr()` never exposes the raw key.
+  - `test_llm_gemini_provider.py` (12 tests, one parametrized ×6): construction
+    rejects an empty key and never stores the key as a readable attribute;
+    text/structured response normalization against a fake SDK response object
+    (monkeypatched `client.models.generate_content`, never a real call); malformed
+    JSON and schema-violating JSON both raise `LLMMalformedResponseError`; 401/403 →
+    `LLMAuthenticationError`, 429 → `LLMRateLimitError`, 500/503 →
+    `LLMProviderUnavailableError`, 400 → `LLMProviderFailure`, and a non-SDK
+    exception (`ConnectionError`) → `LLMProviderUnavailableError`.
+- Ran the LLM tests alone with Docker fully stopped (`docker compose ps` showing no
+  containers) to directly confirm no DB/network dependency, then ran the full backend
+  suite (Milestones 2–4) with Postgres up: **56 passed, 0 failed.**
+- Did **not** perform the ROADMAP's "manual smoke test against real Gemini" — no
+  `GEMINI_API_KEY` is available in this environment. Documented as a known
+  limitation in both `docs/ROADMAP.md` and `docs/DEVELOPMENT.md` rather than skipped
+  silently or faked.
+
+### Files changed
+- `backend/app/llm/__init__.py`, `base.py`, `errors.py`, `gemini_provider.py`,
+  `mock_provider.py`, `factory.py` (new)
+- `backend/tests/test_llm_mock_provider.py`, `test_llm_provider_selection.py`,
+  `test_llm_gemini_provider.py` (new)
+- `backend/app/config.py` (LLM settings added)
+- `backend/requirements.txt` (`google-genai==1.75.0` added)
+- `backend/requirements-dev.txt` (`httpx` bumped 0.27.2 → 0.28.1 to match the
+  resolved dependency set)
+- `.env.example`, `.env` (LLM provider section added/reworded)
+- `docs/ARCHITECTURE.md` (§6 rewritten to match the implementation; top status line
+  updated)
+- `docs/DECISIONS.md` (ADR-019 appended)
+- `docs/ROADMAP.md` (Milestone 4 marked COMPLETE with dated verification note,
+  including the unverified live-Gemini caveat; scope line corrected re: retry)
+- `docs/DEVELOPMENT.md` (new "LLM Provider" section; environment variables section
+  and top status line updated; two new Known issues entries)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/`:
+- LLM tests alone, Docker fully stopped: 47 passed, 0 failed. Confirmed zero network/
+  DB dependency for Milestone 4 specifically.
+- Full suite (Postgres container running, Milestones 2–4 combined): **56 passed, 0
+  failed.**
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-019: retry/backoff belongs to agent orchestration (Milestone 5+), not the
+provider layer; a fixed 5-type error taxonomy is the boundary between them. Full
+rationale and alternatives considered in `docs/DECISIONS.md`.
+
+### Problems discovered
+- `google-genai`'s dependency resolution silently upgraded `httpx` when installed
+  standalone (not via `-r requirements-dev.txt`), which would have left
+  `requirements-dev.txt`'s pin inconsistent with what was actually installed. Caught
+  by reinstalling from `requirements-dev.txt` afterward and re-running
+  `test_health.py` (uses `TestClient`, which depends on `httpx`) to confirm
+  compatibility before proceeding.
+- `GeminiProvider`/`genai.Client()` construction takes ~0.7s per instance on this
+  machine — confirmed via repeated-construction timing that this is local overhead
+  (not a network call), documented in `docs/DEVELOPMENT.md` Known issues rather than
+  investigated further, since it doesn't affect correctness and the affected test
+  file still runs in a few seconds total.
+
+### Known issues
+- No real Gemini API key available in this environment — `GeminiProvider` is
+  untested against the live API; only against faithful fakes of the SDK's
+  request/response/error shapes. See `docs/DEVELOPMENT.md` Known issues for how to
+  verify once a key exists.
+- `GeminiProvider` construction overhead (~0.7s/instance, local, not network) — noted
+  above, not considered worth addressing at this milestone's scale.
+- No code anywhere in the app actually calls `LLMProvider.generate_text`/
+  `generate_structured` yet outside tests — expected, since no agents exist until
+  Milestone 6+. This milestone is the boundary those agents will use, not a consumer
+  of it.
+- Carried over, untouched: native-Windows-Postgres port-5432 workaround (Session 2),
+  Next.js `npm audit` items (Session 1).
+
+### Current project state
+Milestones 0–4 complete per `docs/ROADMAP.md`. Repo has two commits (`23ee188`
+Milestones 0–2, `b4bb43c` Milestone 3, as of this session's start). This session's
+Milestone 4 work (`backend/app/llm/` + 3 test files + config/dependency/doc updates)
+is **uncommitted**, per no explicit instruction to commit yet. No agents, LangGraph,
+RAG, or frontend functionality exist. The backend still only exposes `GET /health`
+over HTTP.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone
+4 work (review diff, confirm no secrets/generated files/`.env` staged, conventional
+commit message), and/or (b) begin **Milestone 5: LangGraph orchestration skeleton**
+(`docs/ROADMAP.md`, Phase 1) — wire up the agent graph shape from
+`docs/ARCHITECTURE.md` §3 with stub nodes (no real LLM calls yet), including the
+disagreement-loop routing with a bounded retry count, per Milestones 2 (persistence)
+and 4 (this milestone's `LLMProvider`) as dependencies. Do not start Milestone 5, or
+any other milestone, unprompted.

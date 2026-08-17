@@ -1,11 +1,11 @@
 # ARCHITECTURE.md — AI Incident Commander
 
-**Status: partially implemented.** §5 (persistence model, Milestone 2) and §8
-(Simulated Production Environment, Milestone 3) are implemented — see
-`docs/ROADMAP.md` for what's built vs. still target-only. The rest of this document
-(agent graph, LLM provider abstraction) remains the *target* architecture that later
-milestones must converge on. Update this file only when the actual architecture
-changes, per the Session End Protocol in `CLAUDE.md`.
+**Status: partially implemented.** §5 (persistence model, Milestone 2), §8 (Simulated
+Production Environment, Milestone 3), and §6 (LLM provider abstraction, Milestone 4)
+are implemented — see `docs/ROADMAP.md` for what's built vs. still target-only. §3–4
+(agent graph) remain the *target* architecture that later milestones must converge on.
+Update this file only when the actual architecture changes, per the Session End
+Protocol in `CLAUDE.md`.
 
 ---
 
@@ -225,12 +225,45 @@ Redis usage (transient only, never sole source of truth):
 
 ## 6. LLM provider abstraction
 
-A single interface (e.g. `LLMProvider.generate_structured(prompt, schema) -> T`) sits
-between agents and any concrete model backend. Initial implementation: Gemini. A second
-implementation, `MockProvider`, returns deterministic canned/parameterized responses and
-is what the test suite and CI use exclusively — no test may require a live API key.
-Adding a second real provider later must not require touching agent code, only a new
-adapter behind this interface.
+**Status: implemented at Milestone 4** (`backend/app/llm/`).
+
+`LLMProvider` (`app/llm/base.py`) is a `Protocol` with exactly three members:
+`model_name` (property), `generate_text(prompt, *, system_prompt=None) ->
+LLMTextResponse`, and `generate_structured(prompt, schema: type[T], *,
+system_prompt=None) -> LLMStructuredResponse[T]`. Agents (Milestone 6+) depend on this
+Protocol and the two response types (`LLMTextResponse`, `LLMStructuredResponse[T]`,
+both carrying a best-effort `LLMUsage`) only — never on a concrete provider's SDK
+classes.
+
+Two implementations:
+- **`GeminiProvider`** (`gemini_provider.py`) — wraps the `google-genai` SDK. All SDK
+  usage (the `genai.Client`, `google.genai.types`, `google.genai.errors`) is confined
+  to this one file. Structured output uses Gemini's `response_schema`/
+  `response_mime_type="application/json"` and re-validates the returned JSON against
+  the requested Pydantic schema before returning it.
+- **`MockProvider`** (`mock_provider.py`) — no API key, no network calls. Both text
+  and structured output are derived deterministically from a hash of
+  `(system_prompt, prompt)` — same input always produces the same output. Supports
+  one-shot `next_response` / `next_data` / `next_error` overrides so tests can force a
+  specific response or simulated failure on the next call, then automatically revert
+  to deterministic behavior.
+
+`get_llm_provider(settings)` (`factory.py`) selects between them via the
+`LLM_PROVIDER` env var (`"mock"` | `"gemini"`), defaulting to `mock` — the entire
+project runs and tests with zero Gemini configuration, per the ₹0 constraint (`CLAUDE.md`
+§2). Switching to a second real provider later requires only a new adapter behind
+`LLMProvider`, never touching agent code.
+
+**Errors:** every provider raises one of 5 fixed types from `app/llm/errors.py`
+(`LLMProviderUnavailableError`, `LLMAuthenticationError`, `LLMRateLimitError`,
+`LLMMalformedResponseError`, `LLMProviderFailure`) — no provider-specific exception
+ever escapes `app/llm/`. No retry/backoff is implemented at this layer; that is an
+orchestration-layer concern for Milestone 5+ to build on top of this taxonomy (see
+`docs/DECISIONS.md` ADR-019).
+
+**Security:** `Settings.gemini_api_key` is a Pydantic `SecretStr` (masked in
+repr/logs); `GeminiProvider` never stores the raw key as a retrievable attribute after
+constructing its client.
 
 ---
 

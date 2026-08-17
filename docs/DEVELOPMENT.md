@@ -1,12 +1,14 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestones 1–3 complete.** A Docker Compose stack (Postgres with pgvector,
+**Status: Milestones 1–4 complete.** A Docker Compose stack (Postgres with pgvector,
 Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
 build and run end to end. The backend has a full data model, Alembic migrations, and a
 repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
-integration tests, plus a deterministic, in-memory Simulated Production Environment
-(§8) for the N+1-query scenario. No agents or LangGraph orchestration exist yet — see
-`docs/ROADMAP.md` for what Milestone 4 onward adds.
+integration tests, a deterministic, in-memory Simulated Production Environment (§8)
+for the N+1-query scenario, and a provider-agnostic LLM boundary (§6) with a Gemini
+implementation and a deterministic, network-free `MockProvider` (the default — the
+whole project runs at ₹0 with zero Gemini configuration). No agents or LangGraph
+orchestration exist yet — see `docs/ROADMAP.md` for what Milestone 5 onward adds.
 
 ---
 
@@ -104,7 +106,8 @@ tracked.
 Copy-Item .env.example .env
 ```
 
-`GEMINI_API_KEY` is not required until Milestone 4 and can be left blank for now.
+`LLM_PROVIDER` defaults to `mock` — `GEMINI_API_KEY`/`GEMINI_MODEL` are only read when
+it's set to `gemini`, and can otherwise stay blank/default. See "LLM Provider" below.
 
 `POSTGRES_HOST`/`POSTGRES_PORT` in `.env` control two *different* things depending on
 context (see `docs/DECISIONS.md` ADR-017):
@@ -299,6 +302,62 @@ pytest tests/test_spe_generation.py tests/test_spe_metrics_correlation.py tests/
 
 ---
 
+## LLM Provider
+
+`backend/app/llm/` is the provider-agnostic LLM boundary (`LLMProvider`
+Protocol) with two implementations — see `docs/ARCHITECTURE.md` §6.
+
+### Running entirely in mock mode (default, no API key, ₹0)
+
+Do nothing — this is the default. `LLM_PROVIDER` defaults to `mock`, and
+`MockProvider` requires no key and makes no network calls:
+
+```python
+from app.llm import get_llm_provider
+
+provider = get_llm_provider()   # MockProvider, using default Settings()
+response = provider.generate_text("what happened to checkout-service?")
+print(response.text)   # deterministic -- same prompt always returns the same text
+```
+
+Every test in `backend/tests/test_llm_*.py` runs this way — none require a
+`GEMINI_API_KEY` or network access. Confirm with Docker/network unavailable:
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_llm_mock_provider.py tests/test_llm_provider_selection.py tests/test_llm_gemini_provider.py -v
+```
+
+(`test_llm_gemini_provider.py` exercises `GeminiProvider` too, but only against
+monkeypatched fakes of the `google-genai` SDK — it never makes a real request.)
+
+### Switching to real Gemini
+
+1. Get a free-tier key from https://aistudio.google.com/.
+2. In `.env`: set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY=<your key>`.
+   `GEMINI_MODEL` defaults to `gemini-2.0-flash`; override if you want a
+   different model.
+3. `get_llm_provider()` now returns a `GeminiProvider` that makes real
+   (metered, free-tier) API calls.
+
+There is currently no code path in this repo that calls `generate_text`/
+`generate_structured` outside tests (no agents exist yet — Milestone 6+),
+so there is no "run the app against real Gemini" command yet; this section
+will grow one once an agent actually calls the provider. A one-off manual
+check in the meantime:
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+python -c "from app.llm import get_llm_provider; print(get_llm_provider().generate_text('Say hello in five words.').text)"
+```
+
+**Never commit a real API key.** `GEMINI_API_KEY` lives only in your local,
+gitignored `.env` — `.env.example` only ever has placeholder/blank values.
+
+---
+
 ## Running the frontend locally without Docker
 
 ```powershell
@@ -321,3 +380,15 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   beyond this milestone's scope (see `CLAUDE.md` Change Control) and this is a
   local-only dev skeleton, not a deployed service. Track as a follow-up decision, not
   a bug to silently fix.
+- No `GEMINI_API_KEY` is available in this development environment, so `GeminiProvider`
+  has never been exercised against the real Gemini API — only against monkeypatched
+  fakes of the `google-genai` SDK (`backend/tests/test_llm_gemini_provider.py`). The
+  code path (request construction, response/error normalization) is fully covered;
+  the *live* smoke test from `docs/ROADMAP.md` Milestone 4's acceptance criteria is
+  not. Run the one-off check in "LLM Provider" → "Switching to real Gemini" above once
+  a key is available, and update `docs/ROADMAP.md` accordingly.
+- `GeminiProvider` construction (`genai.Client(...)`) takes ~0.7s per instance on this
+  machine (local overhead — TLS context/cert-store setup, not a network call; verified
+  by timing repeated constructions after the SDK is already imported). Noticeable
+  across `test_llm_gemini_provider.py`'s ~10 provider constructions (whole file still
+  runs in a few seconds) but not worth optimizing at this milestone's scale.

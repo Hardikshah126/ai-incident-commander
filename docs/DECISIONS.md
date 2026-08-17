@@ -275,3 +275,30 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   the SPE to be queryable from outside the Python process (e.g., a demo UI showing raw
   "production" data), that requires a new decision — the current design assumes
   in-process use only.
+
+## ADR-019: Retry/backoff lives in agent orchestration, not the LLM provider layer; a fixed 5-type error taxonomy sits between them
+- **Date:** 2026-08-17 (Milestone 4)
+- **Context:** `docs/ROADMAP.md`'s original Milestone 4 scope line mentioned "retry on
+  malformed output" as part of structured-output enforcement. Building it at the
+  provider layer was reconsidered during this milestone.
+- **Alternatives considered:** Retry loops inside `GeminiProvider.generate_structured`
+  itself (e.g., re-prompt on `LLMMalformedResponseError`) — rejected: retry policy
+  (how many attempts, backoff, whether to re-prompt with the validation error appended,
+  whether a retry budget is shared across a whole agent run) is an orchestration
+  concern that needs visibility into the calling agent's context, not something the
+  provider can decide in isolation. Building it into the provider now would also mean
+  rebuilding or bypassing it once LangGraph orchestration (Milestone 5) exists.
+- **Rationale:** `GeminiProvider`/`MockProvider` raise one of 5 fixed
+  `LLMProviderError` subtypes (`LLMProviderUnavailableError`,
+  `LLMAuthenticationError`, `LLMRateLimitError`, `LLMMalformedResponseError`,
+  `LLMProviderFailure` — `app/llm/errors.py`) and do nothing else — no retry, no
+  backoff, no swallowing. Callers (future agent/orchestration code) decide what to do
+  with each error type: a rate limit might warrant a backoff-and-retry, a malformed
+  response might warrant a single re-prompt, an auth failure should probably fail the
+  whole run immediately. That decision logic doesn't exist yet and isn't needed until
+  Milestone 5+.
+- **Consequences:** `docs/ROADMAP.md` Milestone 4's scope line was corrected to
+  reflect this. Milestone 5 (LangGraph orchestration skeleton) or later must
+  implement whatever retry policy agents need, using this error taxonomy to decide
+  per-error-type behavior — not by inspecting provider SDK internals, since none leak
+  past `app/llm/`.

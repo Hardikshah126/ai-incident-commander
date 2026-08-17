@@ -1,5 +1,7 @@
 from functools import lru_cache
+from typing import Literal
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,6 +21,13 @@ class Settings(BaseSettings):
     postgres_db: str = "incident_commander"
     postgres_host: str = "localhost"
     postgres_port: int = 5432
+
+    # "mock" requires no API key and makes no network calls -- the default,
+    # so the project always runs at ₹0 without any configuration. Set to
+    # "gemini" (and GEMINI_API_KEY) to use the real provider.
+    llm_provider: Literal["mock", "gemini"] = "mock"
+    gemini_api_key: SecretStr = SecretStr("")
+    gemini_model: str = "gemini-2.0-flash"
 
     model_config = SettingsConfigDict(extra="ignore")
 

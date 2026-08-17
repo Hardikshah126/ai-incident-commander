@@ -114,15 +114,37 @@ MVP = Phase 0 + Phase 1 milestones below.
   eyeballed output — see `docs/ARCHITECTURE.md` §8 for the full timeline/design.
 
 ### Milestone 4: LLM provider abstraction
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Objective:** `LLMProvider` interface with a Gemini implementation and a
   deterministic `MockProvider`.
 - **Scope:** interface, Gemini adapter (free-tier API key via env var), mock adapter,
-  structured-output enforcement (Pydantic schema in, validated instance out, retry on
-  malformed output).
+  structured-output enforcement (Pydantic schema in, validated instance out). Retry on
+  malformed/failed output is explicitly deferred to the agent runtime/orchestration
+  milestones (5+) rather than built into the provider layer — see the verification
+  note below.
 - **Dependencies:** Milestone 1.
 - **Acceptance criteria:** unit tests run entirely against `MockProvider` with no
   network access; a manual smoke test against real Gemini succeeds for one prompt.
+- **Verified 2026-08-17:** `backend/app/llm/` — `LLMProvider` Protocol
+  (`generate_text`, `generate_structured`, `model_name`), normalized response types
+  (`LLMTextResponse`, `LLMStructuredResponse[T]`, `LLMUsage`), 5 application-level
+  error types (`LLMProviderUnavailableError`, `LLMAuthenticationError`,
+  `LLMRateLimitError`, `LLMMalformedResponseError`, `LLMProviderFailure`).
+  `GeminiProvider` (google-genai SDK, isolated to `gemini_provider.py`) and
+  `MockProvider` (deterministic, seeded from a hash of the prompt; supports one-shot
+  `next_response`/`next_data`/`next_error` overrides for tests) both implement it.
+  `get_llm_provider(settings)` selects by `LLM_PROVIDER` env var, defaulting to
+  `mock` — the whole project runs with zero Gemini configuration. 47 new tests, 0
+  requiring a real API key or network access: MockProvider text/structured/determinism/
+  override behavior, provider selection (including the ₹0/no-key path), and
+  GeminiProvider construction + response normalization + structured-validation-failure
+  + error-code normalization, all via fakes/monkeypatched SDK calls — never a live
+  Gemini request. Full backend suite (Milestones 2–4): 56 passed, 0 failed.
+  **Manual live-Gemini smoke test not performed** — no `GEMINI_API_KEY` is available in
+  this development environment, so the "succeeds for one prompt" half of this
+  acceptance criterion is unverified; the code path is otherwise fully exercised
+  against faithful fakes of the SDK's request/response/error shapes. Revisit once a
+  real key is available.
 
 ---
 

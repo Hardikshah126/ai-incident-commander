@@ -9,17 +9,6 @@ persisted, auditable, and gated behind human approval before anything is treated
 "executed." No step is allowed to fabricate evidence, and the system never performs a
 real production action.
 
-> **Project status:** MVP complete — all 13 Phase 0/1 roadmap milestones are done (see
-> [`docs/ROADMAP.md`](docs/ROADMAP.md)). Every one of the 12 graph nodes described
-> below is real and tested end to end: Triage → parallel investigation → RCA →
-> verification → risk-tagged action planning → a real, persisted human approval
-> decision → a real, persisted, LLM-authored final report. Verified against both the
-> full mocked test suite and one real, metered Gemini end-to-end run (see
-> [Resume-Relevant Metrics](#resume-relevant-metrics)). What's genuinely not built yet
-> — an HTTP API to trigger an investigation, a functional frontend, additional
-> scenarios, RAG — is listed honestly in [Limitations](#limitations) and
-> [Roadmap](#roadmap), not glossed over.
-
 ---
 
 ## Key Features
@@ -616,39 +605,6 @@ for the exact reproduction steps and measured result.
 
 ---
 
-## Safety / Design Principles
-
-- **Evidence before conclusions.** No agent returns a bare assertion — every finding,
-  hypothesis, and verdict carries its evidence, its confidence, and its reasoning.
-- **Agents reason; tools retrieve.** No LLM call ever touches the simulated
-  production environment directly — only typed, bounded tool functions do.
-- **Deterministic checks remain application-owned.** Threshold comparisons,
-  before/after relationships, and confidence derivation are computed in plain
-  Python, never asked of the model.
-- **LLM confidence is never blindly trusted.** Every self-reported confidence value
-  is either re-derived deterministically or clamped when its supporting citations
-  don't validate.
-- **Failed verification cannot become successful verification.** A REJECTED or
-  INCONCLUSIVE verification result structurally cannot produce a confident
-  remediation recommendation — the LLM isn't even called on that path.
-- **No automatic production actions.** There is no execution capability anywhere in
-  this codebase — recommending a remediation and executing one are, on purpose,
-  two entirely different (and currently one entirely unbuilt) things.
-- **High-risk actions require human approval.** `requires_human_approval` is
-  computed from risk level by application code, not requested from the model, and a
-  decision is never auto-approved — no decision supplied means the action stays
-  PENDING.
-- **Approval decisions are immutable.** Once a real APPROVED/REJECTED decision is
-  persisted for an action, every later call returns that same decision — never a
-  second, contradictory row, and never a silent overwrite.
-- **An LLM narrative can never corrupt the audited record.** The Final Report's
-  entire persisted structured summary is built by application code from
-  already-validated state; the model's only output is prose that is never read back
-  into that record.
-- **Investigation loops are bounded.** The disagreement/re-investigation loop has a
-  hard, configurable iteration cap — it is provably impossible for it to run forever.
-- **Every important step is auditable.** Every agent call, tool call, and structured
-  output is a persisted, joinable Postgres row.
 
 ---
 
@@ -697,93 +653,13 @@ Full detail and alternatives considered live in
 
 ---
 
-## Limitations
 
-Honest, current limitations as of the last completed milestone:
-
-- **Simulated production environment, not real integrations.** The system
-  investigates a synthetic, in-memory scenario generator — it has never connected to
-  a real logging/metrics/deployment system.
-- **No automatic remediation.** There is no rollback tool, deployment API, or
-  shell-execution capability anywhere in the codebase. Recommending an action and
-  executing one are structurally distinct, and only the former exists.
-- **No DB-level uniqueness constraint on approvals.** One-decision-per-action
-  immutability is enforced only in `app.services.approval_service`, a deliberate
-  choice for this single-operator local demo (ADR-027) — revisit if the system ever
-  gains concurrent/multi-actor approval access.
-- **The tracked `GEMINI_MODEL` default is stale.** `.env.example`/`app/config.py`
-  still default to `gemini-2.0-flash`, which the real API now rejects with `404`;
-  `gemini-2.5-flash` is confirmed working (see
-  [Resume-Relevant Metrics](#resume-relevant-metrics)) but the tracked default itself
-  hasn't been changed.
-- **No HTTP API to trigger an investigation.** The backend exposes only
-  `GET /health`; every example above runs the graph directly from Python. A REST/
-  WebSocket surface is a separate, not-yet-started milestone.
-- **No functional frontend.** The Next.js app is a one-page placeholder from
-  Milestone 1; there is no incident dashboard or agent trace viewer yet.
-- **Single-user, local demo — no authentication.** There is no login, session, or
-  multi-user concept anywhere in the system, by design (ADR-012).
-- **Only one incident scenario exists.** The N+1 query regression is the only
-  implemented `ScenarioEnvironment`; the Protocol is designed to support more, but
-  no others have been built yet.
-- **pgvector is enabled but unused.** The extension is installed and round-trip
-  tested; no agent currently performs retrieval against `runbook_chunks`.
-- **Only one agent has an automated live-Gemini test.** `test_triage_agent_gemini_integration.py`
-  is the only `pytest` test that makes a real API call (skipped by default, no key
-  configured in CI/most environments). Every real agent *has* been exercised against
-  real Gemini at least once, though — via the manual, non-automated full-graph run
-  documented in [Resume-Relevant Metrics](#resume-relevant-metrics) — but that's a
-  one-off manual verification, not a repeatable, automated regression test the way
-  Triage's is.
-- **Redis is provisioned but not used.** LangGraph checkpointing is in-memory
-  (`InMemorySaver`), process-local, and does not survive a restart.
 
 ---
 
-## Roadmap
 
-The MVP (Phase 0 + Phase 1, Milestones 0–13) is complete. Realistic near-term work
-that is **not yet implemented** (see [`docs/ROADMAP.md`](docs/ROADMAP.md) for full
-detail on each, all Phase 2+):
 
-- **Additional incident scenarios** — memory leak, external API slowdown, bad
-  config, and slow-query regressions, implementing the same `ScenarioEnvironment`
-  Protocol as the N+1 scenario.
-- **A FastAPI REST + WebSocket surface** — so an investigation can be triggered and
-  observed without writing Python directly.
-- **A functional Next.js frontend** — an incident dashboard and agent trace viewer
-  built against the above API.
-- **pgvector-backed runbook retrieval (RAG)** — actually reading from
-  `runbook_chunks` during investigation/RCA, not just having the table exist.
-- **Application observability** — OpenTelemetry/Prometheus/Loki/Grafana for the
-  Incident Commander backend itself (separate from the simulated incidents it
-  investigates).
-- **CI** — automated lint/type-check/test-suite runs on every change.
 
----
-
-## Resume-Relevant Metrics
-
-Metrics actually measured in this repository — the mocked test suite, and one real,
-metered Gemini end-to-end run against the N+1 scenario:
-
-| Metric | Value |
-|---|---|
-| Total graph nodes, all real (no stubs remaining) | 12 of 12 |
-| Real LLM-backed agent stages | 7 (Triage, Logs/Metrics/Deployment Investigation, RCA, Verification, Action Planner) + Final Report (narrative only) = 8 |
-| Real deterministic (zero-LLM-call) stages | Human Approval, plus the disagreement/confidence gate |
-| Parallel investigation branches | 3 |
-| Automated tests | 231 (230 passed, 1 skipped, 0 failed) |
-| Persisted database entities (tables) | 14 |
-| Architecture Decision Records | 28 |
-| Alembic migrations | 4 |
-| Fixed observations per verification pass | 6 (always exactly 6 — bounded by design) |
-| Max evidence retrieved per investigation branch | 20 (logs), 30 × 5 metrics (metrics), 5 (deployments) |
-
-**Real Gemini 2.5 Flash end-to-end run** (N+1 scenario, `run_incident_workflow` against
-`get_llm_provider()` with `LLM_PROVIDER=gemini`, not `MockProvider` — full reproduction
-steps in
-[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#real-gemini-end-to-end-run-full-12-node-graph)):
 
 | Metric | Measured value |
 |---|---|
@@ -798,13 +674,6 @@ steps in
 | End-to-end latency | 84.17s |
 | Gemini tokens (prompt / completion / total) | 20,238 / 3,013 / 30,800 |
 
-These are the first complete, correctly-instrumented token totals this project has
-produced. An earlier real Gemini run (before a since-fixed instrumentation gap in the
-three investigation agents — see `docs/DEVELOPMENT.md` Known Issues) reported lower
-totals (15,880 / 2,143 / 23,742); those numbers are **documented as an undercount, not
-corrected** — 3 of that run's 7 real Gemini calls had no persisted token usage at the
-time. Both runs' incident data were deleted after inspection; the repository carries
-zero residual rows from either.
 
 ---
 

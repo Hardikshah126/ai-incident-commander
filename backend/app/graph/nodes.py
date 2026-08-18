@@ -1,14 +1,20 @@
 """Nodes for the incident investigation graph.
 
 `triage` (Milestone 6), the three investigation branches -- `logs`,
-`metrics`, `deployment` (Milestone 7) -- and `rca` (Milestone 8) are real,
-LLM-backed nodes; see app.agents.triage / app.agents.logs_investigation /
+`metrics`, `deployment` (Milestone 7) -- `rca` (Milestone 8), and
+`verification` (Milestone 10) are real, LLM-backed nodes; see
+app.agents.triage / app.agents.logs_investigation /
 app.agents.metrics_investigation / app.agents.deployment_investigation /
-app.agents.rca. Every node from `disagreement_gate` onward remains a
-deterministic stub: no LLM calls, no database access, a pure function of
-`IncidentState` that returns a predictable partial update. Real agent
-reasoning (Milestone 9+) will replace these bodies one at a time without
-changing the graph shape or state contract.
+app.agents.rca / app.agents.verification. Every node from
+`action_planning` onward remains a deterministic stub: no LLM calls, no
+database access, a pure function of `IncidentState` that returns a
+predictable partial update. Real agent reasoning (Milestone 11+) will
+replace these bodies one at a time without changing the graph shape or
+state contract. `disagreement_gate`/`route_after_disagreement_gate` are
+also deterministic stubs, but permanently so -- they are the bounded
+proceed-vs-loop-back gate itself (docs/DECISIONS.md ADR-020), not a
+stand-in for a future real agent (see docs/ROADMAP.md Milestone 9's
+verification note).
 """
 
 import uuid
@@ -22,6 +28,7 @@ from app.agents.logs_investigation import run_logs_investigation
 from app.agents.metrics_investigation import run_metrics_investigation
 from app.agents.rca import InvestigationBranchOutcome, run_rca_analysis
 from app.agents.triage import run_triage
+from app.agents.verification import VerificationResult, VerificationStatus, run_verification
 from app.graph.state import (
     ActionStub,
     ApprovalStatus,
@@ -30,7 +37,6 @@ from app.graph.state import (
     BranchStatus,
     IncidentState,
     ReportStub,
-    VerificationResultStub,
     WorkflowStatus,
 )
 from app.llm.base import LLMProvider
@@ -42,7 +48,7 @@ from app.spe.base import ScenarioEnvironment
 
 # Tunable constants for the deterministic stub decisions below. Real
 # thresholds (if any survive into later real agent logic) belong to
-# Milestone 9+; these exist only to make the skeleton's control flow
+# Milestone 11+; these exist only to make the skeleton's control flow
 # exercisable.
 CONFIDENCE_THRESHOLD = 0.7
 MIN_FINDINGS_FOR_AGREEMENT = 3
@@ -324,24 +330,99 @@ def prepare_reinvestigation_node(state: IncidentState) -> dict:
     }
 
 
-def verification_node(state: IncidentState) -> dict:
-    if state.disagreement:
-        result = VerificationResultStub(
-            confirmed=False,
-            unresolved=True,
-            summary=(
-                f"insufficient confidence / unresolved disagreement after "
-                f"{state.investigation_iteration + 1} investigation pass(es): "
-                f"{state.disagreement_reason}"
-            ),
-        )
-    else:
-        leading = state.hypotheses[-1] if state.hypotheses else None
-        result = VerificationResultStub(
-            confirmed=True,
-            summary=f"stub verification confirmed: {leading.description if leading else 'no hypothesis'}",
-        )
-    return {"status": WorkflowStatus.PLANNING_ACTION, "verification_result": result}
+def make_verification_node(
+    llm: LLMProvider, scenario: ScenarioEnvironment, session_factory: Callable[[], Session]
+) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function -- same reasoning as
+    `make_triage_node`/`make_investigation_node`/`make_rca_node`: the real
+    verification node needs an `LLMProvider`, a `ScenarioEnvironment` (it
+    re-queries the SPE directly for a targeted verification check -- unlike
+    RCA, which only reads already-persisted findings/evidence), and a DB
+    session.
+
+    The `state.disagreement` short-circuit below is unchanged from the
+    Milestone 5 stub and is the literal mechanism behind "verification
+    should only execute once the gate routes forward" (this milestone's
+    own instruction): `disagreement_gate`/`route_after_disagreement_gate`
+    (untouched by this milestone) route to `verification` in two cases --
+    disagreement resolved, or the bound was reached with disagreement
+    still unresolved. Only the first case runs the real agent; the second
+    produces the same explicit unresolved result the stub always did,
+    without ever calling the LLM or the SPE for a hypothesis the gate
+    itself has already said isn't confidently established.
+    """
+
+    def verification_node(state: IncidentState) -> dict:
+        if state.disagreement:
+            result = VerificationResult(
+                hypothesis_id=None,
+                status=VerificationStatus.INCONCLUSIVE,
+                confirmed=False,
+                unresolved=True,
+                confidence=0.0,
+                reasoning_summary=(
+                    f"insufficient confidence / unresolved disagreement after "
+                    f"{state.investigation_iteration + 1} investigation pass(es): "
+                    f"{state.disagreement_reason}"
+                ),
+                unresolved_questions=[state.disagreement_reason] if state.disagreement_reason else [],
+                summary=(
+                    f"insufficient confidence / unresolved disagreement after "
+                    f"{state.investigation_iteration + 1} investigation pass(es): "
+                    f"{state.disagreement_reason}"
+                ),
+            )
+            return {"status": WorkflowStatus.PLANNING_ACTION, "verification_result": result, "verification_error": None}
+
+        with session_factory() as session:
+            agent_executions = AgentExecutionRepository(session)
+            evidence_repo = EvidenceRepository(session)
+            hypotheses_repo = HypothesisRepository(session)
+            try:
+                outcome = run_verification(
+                    incident_id=state.incident_id,
+                    triage_result=state.incident_context,
+                    hypotheses=state.hypotheses,
+                    scenario=scenario,
+                    llm=llm,
+                    agent_executions=agent_executions,
+                    evidence=evidence_repo,
+                    hypotheses_repo=hypotheses_repo,
+                )
+            except Exception as exc:
+                # Broad on purpose -- same documented outer safety net as
+                # make_triage_node / make_investigation_node / make_rca_node:
+                # a verification failure (tool, LLM, malformed response, or
+                # persistence) must not crash the graph, and must never be
+                # allowed to look like a successful verification.
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                fallback = VerificationResult(
+                    hypothesis_id=None,
+                    status=VerificationStatus.INCONCLUSIVE,
+                    confirmed=False,
+                    unresolved=True,
+                    confidence=0.0,
+                    reasoning_summary=f"verification failed: {exc}",
+                    summary=f"verification failed: {exc}",
+                )
+                return {
+                    "status": WorkflowStatus.PLANNING_ACTION,
+                    "verification_result": fallback,
+                    "verification_error": f"verification: {exc}",
+                }
+            session.commit()
+
+        return {
+            "status": WorkflowStatus.PLANNING_ACTION,
+            "verification_result": outcome.result,
+            "verification_error": None,
+            "agent_execution_ids": [outcome.execution_id],
+        }
+
+    return verification_node
 
 
 def action_planning_node(state: IncidentState) -> dict:

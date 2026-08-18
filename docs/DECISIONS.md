@@ -477,3 +477,61 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   narrow, explainable rule (one `min()` clamp, one `max()` reduction), not a
   confidence-modeling system -- if a more sophisticated aggregate confidence approach
   is ever needed, it is a new decision, not a quiet extension of this one.
+
+## ADR-025: Verification's 3-state status and supporting/contradicting evidence distinction live at the application layer, not the database schema
+- **Date:** 2026-08-18 (Milestone 10)
+- **Context:** Milestone 10 required a `VerificationResult` with an explicit bounded
+  status enum (CONFIRMED / REJECTED / INCONCLUSIVE) and separate
+  `supporting_evidence`/`contradicting_evidence` fields. Two mismatches with the
+  existing §5 schema (Milestone 2) surfaced:
+  1. `app.db.models.VerificationOutcome` (the persisted `verification_results.outcome`
+     Postgres enum) has only two values, `CONFIRMED`/`REFUTED` -- there is no
+     persisted slot for a genuinely distinct "we could not determine this" state.
+  2. `verification_result_evidence_links` (unlike `hypothesis_evidence_links`) has no
+     `relationship_type` column -- it is a flat "this evidence was involved" link,
+     with no supporting-vs-contradicting distinction at the DB level.
+- **Alternatives considered:**
+  - Add an Alembic migration: `ALTER TYPE verification_outcome ADD VALUE
+    'INCONCLUSIVE'`, and add a `relationship_type` column to
+    `verification_result_evidence_links` mirroring `hypothesis_evidence_links` --
+    rejected: this milestone's own instructions were unusually explicit and repeated
+    on this exact point ("do not add database tables unless the current schema
+    genuinely cannot support the requirement," "do not redesign the database," "use
+    the existing repository/schema"). The existing schema is not *incapable* of
+    representing verification outcomes -- `REFUTED` already means "not confirmed,"
+    which is true of both REJECTED and INCONCLUSIVE at the coarse level the database
+    actually needs for `Hypothesis.status`-adjacent bookkeeping; only the *richer*
+    domain-level distinction the milestone asked for has nowhere to live in the
+    current columns.
+  - Silently collapse the domain model to the DB's 2-state shape everywhere (drop
+    `INCONCLUSIVE` and the supporting/contradicting split from the Pydantic types
+    too) -- rejected: this would fail the milestone's explicit schema requirement
+    outright, and would remove real, useful structure (the distinction between "we
+    actively found this wrong" and "we don't know" matters to a human reading a
+    verification result, and to a later Action Planner deciding whether to escalate).
+- **Rationale:** `app.agents.verification.VerificationStatus` (CONFIRMED / REJECTED /
+  INCONCLUSIVE) and `VerificationResult.supporting_evidence_ids`/
+  `contradicting_evidence_ids` are the full-fidelity domain types --
+  `IncidentState.verification_result` holds one directly, and the complete structured
+  LLM response (including which labels were cited as supporting vs. contradicting) is
+  persisted in the `ToolCall` audit trail (`tool_name="llm.generate_structured"`,
+  ADR-021's existing boundary). Only the *persisted* `verification_results` row uses
+  the coarser existing shape: `REJECTED` and `INCONCLUSIVE` both map to
+  `VerificationOutcome.REFUTED` (both are, at the database's level of granularity,
+  "not confirmed"), and `verification_result_evidence_links` links the union of
+  supporting and contradicting evidence IDs as one flat set (mirroring how
+  `HypothesisRepository.add_verification_result`'s existing signature already only
+  accepts one undifferentiated `evidence_ids` sequence). A verification pass with no
+  viable hypothesis at all (`hypothesis_id=None`) persists no `verification_results`
+  row -- the FK is `NOT NULL`, and there being nothing to attach a row to is itself
+  the correct, self-explanatory outcome, not a gap.
+- **Consequences:** Zero schema changes, zero new tables, zero migrations for this
+  milestone -- fully compliant with its explicit instructions. The full 3-state,
+  supporting-vs-contradicting-aware result is available everywhere application code
+  and tests actually consume `VerificationResult` (graph state, the returned
+  `VerificationOutcome`, the audit trail); only a direct SQL query against
+  `verification_results.outcome` or `verification_result_evidence_links` would see
+  the coarser, collapsed shape. If a future milestone needs to query "was this
+  specifically REJECTED vs. INCONCLUSIVE" or "was this evidence specifically
+  contradicting" directly from SQL (rather than from the JSONB audit trail), that is
+  a new, deliberate schema decision -- not an incremental extension of this one.

@@ -15,6 +15,16 @@ from app.agents.rca import (
     run_rca_analysis,
 )
 from app.agents.triage import Severity, TriageInputError, TriageOutcome, TriageResult, run_triage
+from app.agents.verification import (
+    VerificationContent,
+    VerificationOutcome,
+    VerificationResult,
+    VerificationStatus,
+    build_verification_package,
+    build_verification_prompt,
+    run_verification,
+    select_hypothesis_to_verify,
+)
 
 __all__ = [
     "Severity",
@@ -39,4 +49,12 @@ __all__ = [
     "build_evidence_package",
     "build_rca_prompt",
     "run_rca_analysis",
+    "VerificationContent",
+    "VerificationOutcome",
+    "VerificationResult",
+    "VerificationStatus",
+    "build_verification_package",
+    "build_verification_prompt",
+    "run_verification",
+    "select_hypothesis_to_verify",
 ]

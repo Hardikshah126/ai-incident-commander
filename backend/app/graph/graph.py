@@ -3,10 +3,12 @@
 Kept separate from the API layer -- this module only orchestrates the
 node functions in app/graph/nodes.py. `build_graph` is the one place that
 wires real infrastructure (an `LLMProvider`, a `ScenarioEnvironment`, a DB
-session factory) into the `triage`, investigation, and `rca` nodes; every
-node from `disagreement_gate` onward stays a pure stub with no
-infrastructure dependency at all. See docs/DECISIONS.md ADR-020, ADR-021,
-ADR-022, ADR-024.
+session factory) into the `triage`, investigation, `rca`, and
+`verification` nodes; every node from `action_planning` onward stays a
+pure stub with no infrastructure dependency at all (as does
+`disagreement_gate` itself, permanently -- see app/graph/nodes.py's module
+docstring). See docs/DECISIONS.md ADR-020, ADR-021, ADR-022, ADR-024,
+ADR-025.
 """
 
 from collections.abc import Callable
@@ -26,10 +28,10 @@ from app.graph.nodes import (
     make_investigation_node,
     make_rca_node,
     make_triage_node,
+    make_verification_node,
     prepare_reinvestigation_node,
     route_after_aggregation,
     route_after_disagreement_gate,
-    verification_node,
 )
 from app.graph.state import IncidentState
 from app.llm import LLMProvider, get_llm_provider
@@ -81,7 +83,7 @@ def build_graph(
     graph.add_node("rca", make_rca_node(resolved_llm, session_factory))
     graph.add_node("disagreement_gate", disagreement_gate_node)
     graph.add_node("prepare_reinvestigation", prepare_reinvestigation_node)
-    graph.add_node("verification", verification_node)
+    graph.add_node("verification", make_verification_node(resolved_llm, scenario, session_factory))
     graph.add_node("action_planning", action_planning_node)
     graph.add_node("human_approval", human_approval_node)
     graph.add_node("final_report", final_report_node)

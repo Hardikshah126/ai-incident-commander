@@ -12,6 +12,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from app.agents import finding as _finding
 from app.agents import rca as _rca
 from app.agents import triage as _triage
+from app.agents import verification as _verification
 from app.graph import state as _state
 
 # Every custom type that can appear in IncidentState -- explicit, not
@@ -28,7 +29,6 @@ _ALLOWED_STATE_TYPES = (
             "BranchStatus",
             "ApprovalStatus",
             "BranchResult",
-            "VerificationResultStub",
             "ActionStub",
             "ReportStub",
             "IncidentState",
@@ -37,6 +37,7 @@ _ALLOWED_STATE_TYPES = (
     | {(_triage.__name__, name) for name in ("Severity", "TriageResult")}
     | {(_finding.__name__, name) for name in ("Finding", "FindingContent")}
     | {(_rca.__name__, name) for name in ("RCAHypothesis",)}
+    | {(_verification.__name__, name) for name in ("VerificationResult", "VerificationStatus")}
 )
 
 

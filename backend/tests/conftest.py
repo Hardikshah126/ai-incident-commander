@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.agents.finding import FindingContent
 from app.agents.rca import RCAHypothesisContent, RCAResultContent
 from app.agents.triage import Severity, TriageResult
+from app.agents.verification import VerificationContent, VerificationStatus
 from app.config import get_settings
 from app.db.models import Incident
 from app.llm import MockProvider
@@ -93,7 +94,10 @@ class _CoherentMockProvider(MockProvider):
     than hard-coding a guessed "RE_n" label (which shifts depending on how
     much real evidence the logs/deployment branches happened to retrieve),
     it reads whichever "[RE_n]" labels actually appear in its own prompt
-    and cites the first one, exactly like a careful real model would.
+    and cites the first one, exactly like a careful real model would. The
+    verification branch (Milestone 10) does the same for "[V_n]" labels --
+    `build_verification_package` always creates exactly 6 observation rows
+    regardless of service match, so a "V1" citation is always available.
     """
 
     def __init__(
@@ -138,6 +142,16 @@ class _CoherentMockProvider(MockProvider):
                     unresolved_questions=[],
                     overall_confidence=self._finding_confidence,
                     disagreement=False,
+                )
+            elif schema is VerificationContent:
+                cited = re.findall(r"\[(V\d+)\]", prompt)[:1]
+                self.next_data = VerificationContent(
+                    status=VerificationStatus.CONFIRMED,
+                    supporting_evidence_refs=cited,
+                    contradicting_evidence_refs=[],
+                    confidence=self._finding_confidence,
+                    reasoning_summary="coherent test-fixture verification reasoning",
+                    unresolved_questions=[],
                 )
         return super().generate_structured(prompt, schema, system_prompt=system_prompt)
 

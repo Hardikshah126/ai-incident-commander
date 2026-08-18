@@ -1793,3 +1793,264 @@ can both confirm and, in a constructed test case, refute a hypothesis) -- replac
 only the `verification` stub, same closure-factory pattern established for every
 real node since Milestone 6, graph topology unchanged. Do not start Milestone 10, or
 any other milestone, unprompted.
+
+*(Note: this became stale later the same day -- commit `a564e18` committed
+Milestone 9's documentation-only update before Session 11 below began. Session log
+entries are append-only and not retroactively corrected.)*
+
+---
+
+## Session 11
+
+**Date:** 2026-08-18
+
+### Objective
+Implement Milestone 10 (Verification Agent): replace only the `verification` stub
+with a real agent that independently tests the highest-confidence viable RCA
+hypothesis against fresh, targeted observations re-queried from the Milestone 3 SPE
+-- not by asking the LLM "is this hypothesis correct?" directly, but by retrieving
+real observations through typed tools, computing objective relationships in
+application code, and only then asking the LLM to interpret those specific,
+already-gathered facts. No Action Planner changes, no remediation, graph topology
+unchanged beyond wiring in the one real node.
+
+### Completed
+- No new third-party dependency -- `app/agents/verification.py` uses only what
+  Milestones 2-8 already installed, plus the existing
+  `app.tools.spe_tools.query_deployments`/`query_metrics` (reused verbatim, no
+  duplicate SPE query implementation).
+- **Schema tension identified and resolved without any migration (documented as
+  ADR-025, the central design decision this session):** the milestone required an
+  explicit 3-state `CONFIRMED`/`REJECTED`/`INCONCLUSIVE` status and separate
+  supporting/contradicting evidence fields, but the existing `verification_results`
+  table's `outcome` column only has two values (`CONFIRMED`/`REFUTED`), and
+  `verification_result_evidence_links` (unlike `hypothesis_evidence_links`) has no
+  `relationship_type` column at all. Given this milestone's own repeated, explicit
+  instructions ("do not add database tables unless the current schema genuinely
+  cannot support the requirement," "do not redesign the database," "use the existing
+  repository/schema"), resolved by keeping the full-fidelity 3-state
+  `VerificationStatus` and the supporting/contradicting split entirely at the
+  application layer (`IncidentState.verification_result` + the `ToolCall` audit
+  trail) while persisting through the *existing*, unmodified schema:
+  `REJECTED`/`INCONCLUSIVE` both map to `VerificationOutcome.REFUTED` on write, and
+  supporting+contradicting evidence persist as one flat linked set. Zero migrations,
+  zero new tables, zero new columns.
+- `backend/app/agents/verification.py` (new):
+  - `select_hypothesis_to_verify`: highest-confidence *viable* hypothesis from RCA's
+    output, never blindly the highest confidence in the raw list -- viability is
+    re-checked against the database (exists for this incident, meaningful
+    description, confidence genuinely in [0,1], every cited evidence id still
+    resolves to a real row), not just trusted from the in-memory `RCAHypothesis`
+    object (state can be checkpointed/deserialized between graph passes). No viable
+    candidate -> an explicit `INCONCLUSIVE` result with `hypothesis_id=None`; nothing
+    invented, and (the FK being `NOT NULL`) nothing persisted to `verification_results`
+    in that case -- only the `AgentExecution` recording the attempt.
+  - `build_verification_package`: the typed, bounded, deterministic verification
+    procedure -- always exactly 6 real observations, each persisted as its own
+    `Evidence` row (`source="verification"`) and labeled "V1".."V6" before the LLM
+    ever sees any of it: one `query_deployments` call (temporal anchor) plus one
+    `query_metrics` call each for `db_query_count` (query-volume amplification),
+    `db_connection_utilization_pct` (connection saturation), `latency_p99_ms`
+    (latency increase), `error_rate` (error increase), plus one derived
+    temporal-correlation summary. `_metric_relationship` computes before/after means,
+    "increased" (direction), amplification factor, and (for saturation specifically)
+    the post-deployment *max* -- plain Python, not the LLM (CLAUDE.md §5).
+  - `VerificationContent`/`VerificationResult`: two-tier split matching the
+    Finding/RCAHypothesis pattern. `VerificationContent` (LLM-generated) has no
+    `confirmed` field at all -- only a bounded `status` enum -- so there is nothing
+    for the model to report inconsistently; `confirmed`/`unresolved` are derived
+    purely from `status` by application code (CONFIRMED->confirmed=True,
+    REJECTED/INCONCLUSIVE->confirmed=False, INCONCLUSIVE->unresolved=True). A
+    CONFIRMED verdict with zero validated supporting citations, or a REJECTED verdict
+    with zero validated contradicting citations, is downgraded to INCONCLUSIVE and
+    confidence-clamped to `MAX_CONFIDENCE_WITHOUT_VALIDATED_OBSERVATIONS` (0.2) --
+    the same don't-trust-an-unsupported-strong-claim principle as RCA's ADR-024,
+    extended here.
+  - `run_verification`: persists a real `AgentExecution` (`agent_name=VERIFICATION`),
+    the 6 observation `ToolCall`s plus the `llm.generate_structured` call
+    (ADR-021's boundary, unchanged), and (only when a hypothesis was actually
+    verified) one `VerificationResult` row + evidence links via the existing,
+    unmodified `HypothesisRepository.add_verification_result`.
+- `backend/app/graph/nodes.py`: replaced the stub `verification_node` with
+  **`make_verification_node(llm, scenario, session_factory)`** -- same factory
+  pattern as every other real node. Preserved the stub's exact
+  `if state.disagreement:` short-circuit unchanged: this is the literal mechanism
+  behind "verification should only execute once the gate routes forward" (this
+  milestone's own requirement) -- when the gate force-proceeds with disagreement
+  still `True` (bound reached), verification produces the same explicit unresolved
+  result it always has, without ever calling the LLM or the SPE for a hypothesis the
+  gate itself has already said isn't confidently established. Same broad-except/
+  commit-or-rollback outer safety net as every other real node on failure, producing
+  an explicit `INCONCLUSIVE`/`unresolved=True` fallback + `verification_error` set --
+  the graph never reports successful verification after an internal failure.
+- `backend/app/graph/state.py`: removed `VerificationResultStub`; `verification_result:
+  VerificationResult | None` (imported from `app.agents.verification`); added
+  `verification_error: str | None = None`, matching `triage_error`/`rca_error`'s
+  established pattern exactly. `action_planning_node`/`final_report_node`
+  (Milestone 5 stubs) needed **zero changes** -- they already only read
+  `.unresolved`/`.summary`, both of which the real `VerificationResult` still
+  provides with identical semantics.
+- `backend/app/graph/graph.py`/`checkpoint.py`: wired `make_verification_node`
+  (passing `scenario` too, since -- unlike RCA -- verification re-queries the SPE
+  directly); checkpoint allowlist updated for `VerificationResult`/`VerificationStatus`,
+  dead `VerificationResultStub` entry removed.
+- `backend/tests/conftest.py`: extended `_CoherentMockProvider` for
+  `VerificationContent` -- reads whichever `[V_n]` labels actually appear in its own
+  prompt (regex, same technique as the RCA branch's `[RE_n]` handling) and cites the
+  first one with `status=CONFIRMED`, rather than guessing a label that might not
+  exist; reliable because `build_verification_package` always creates exactly 6
+  observation rows regardless of service match.
+- **Real-scenario-data surprise found and fixed during testing (not a bug in the
+  agent, a miscalibrated first-draft threshold):** an initial "saturated" check
+  compared the post-deployment *mean* `db_connection_utilization_pct` against a 90%
+  threshold and failed against the real N+1 scenario (mean ~77%, diluted by the
+  gradual ramp-up period right after deployment, before saturation actually sets in)
+  -- even though the metric genuinely does reach ~95-100% later in the window.
+  Fixed by checking the post-deployment *max* instead of the mean specifically for
+  the saturation check (kept the mean-based "increased" check for the other three
+  metrics, where a direction check is what's actually being asked) -- a more
+  semantically correct definition of "saturation" (did it reach a critical level),
+  not just a threshold tuned to pass a test.
+- Manually ran the graph end to end against the real N+1 scenario with plain
+  `MockProvider` auto-fill (not the coherent fixture): disagreement never resolved
+  (same as Milestone 8's demo, unrelated to this milestone), so the bound was hit and
+  verification was correctly *skipped entirely* (`hypothesis_id=None`,
+  `status=INCONCLUSIVE`, `verification_error=None` -- not a failure, a correct
+  orchestration decision) -- confirming the disagreement-gate short-circuit works
+  end-to-end in a genuinely uncoordinated run, not just in a unit test. Deleted the
+  manually-created incident row afterward.
+- Wrote 30 new tests: `test_verification_agent.py` (27, agent-level, real Postgres,
+  real SPE, real persisted Hypotheses/Evidence set up directly via the repository
+  layer, `MockProvider` for the LLM boundary only) -- hypothesis selection (highest
+  viable confidence; empty description, not-persisted-for-this-incident, and
+  dangling-evidence-reference all correctly excluded; no-viable-hypothesis produces
+  an explicit inconclusive result without inventing one); the verification package
+  (always 6 bounded labeled observations; deployment time matches real scenario
+  data; query-volume amplification, DB connection saturation, latency/error increase,
+  and temporal correlation all confirmed against the real N+1 scenario's actual
+  numbers; a mismatched service yields indeterminate, never guessed, relationships);
+  evidence citation (valid citations linked, **hallucinated citation dropped**, same
+  label cited both ways favors supporting); CONFIRMED/REJECTED/INCONCLUSIVE results
+  and the confirmed/unresolved consistency deterministic derivation; the
+  no-evidence-downgrade-to-INCONCLUSIVE guardrail for both CONFIRMED and REJECTED;
+  contradictory observations (both supporting and contradicting citations at once)
+  still producing a coherent, non-crashing result; AgentExecution/VerificationResult/
+  evidence-link persistence; provider failure, malformed response, and **tool
+  failure** (a fake `ScenarioEnvironment` whose query methods raise) all correctly
+  marking the execution failed and re-raising, never persisting a phantom result.
+  `test_graph_verification_integration.py` (3, graph-level) -- full graph reaches a
+  real CONFIRMED verification traceable to persisted DB rows on the real N+1
+  scenario; a verification-specific provider failure (forced via a locally-wrapped
+  provider that raises only on the `VerificationContent` schema) degrades the graph
+  gracefully to COMPLETE/INCONCLUSIVE rather than crashing or reporting false
+  success; and the disagreement-gate short-circuit is proven directly by querying
+  the database and confirming **no** `VERIFICATION` `AgentExecution` row exists at
+  all when the bound forces proceed with disagreement still unresolved.
+- Adapted 2 pre-existing graph-level `agent_execution_ids`-count assertions (6th
+  real node added its own execution id: 5 -> 6 in
+  `test_graph_execution.py`/`test_graph_triage_integration.py`) -- no other
+  pre-existing test needed any change; `test_graph_disagreement_loop.py` in
+  particular required zero edits, confirming Milestone 9's audit finding (the gate
+  itself needs nothing from Milestone 10) held in practice, not just on paper.
+- Ran the full backend suite 3 times in a row to confirm repeatability: **173
+  passed, 1 skipped (Gemini, no key), 0 failed**, each time. Verified zero residual
+  rows across all application tables afterward via direct SQL count each time.
+- Did **not** add a live-Gemini integration test for verification -- same precedent
+  as Milestones 7/8: verification uses the exact same `LLMProvider.generate_structured`
+  code path triage's existing `@pytest.mark.integration` test already exercises live.
+
+### Files changed
+- `backend/app/agents/verification.py` (new)
+- `backend/app/agents/__init__.py` (exports `VerificationContent`, `VerificationOutcome`,
+  `VerificationResult`, `VerificationStatus`, `build_verification_package`,
+  `build_verification_prompt`, `run_verification`, `select_hypothesis_to_verify`)
+- `backend/app/graph/state.py` (`VerificationResultStub` removed;
+  `verification_result: VerificationResult`; `verification_error` field added)
+- `backend/app/graph/nodes.py` (stub `verification_node` removed;
+  `make_verification_node` factory added)
+- `backend/app/graph/graph.py` (wires `make_verification_node`, passing `scenario`)
+- `backend/app/graph/checkpoint.py` (allowlist updated for `VerificationResult`/
+  `VerificationStatus`, dead `VerificationResultStub` entry removed)
+- `backend/tests/conftest.py` (`_CoherentMockProvider` extended for
+  `VerificationContent`)
+- `backend/tests/test_verification_agent.py`, `test_graph_verification_integration.py`
+  (new)
+- `backend/tests/test_graph_execution.py`, `test_graph_triage_integration.py`
+  (`agent_execution_ids` count 5 -> 6)
+- `docs/ARCHITECTURE.md` (§3 implementation section, new Verification Agent
+  subsection, new "RCA evidence vs. verification observations" explanation, §4 table
+  row, top status line)
+- `docs/DECISIONS.md` (ADR-025 appended)
+- `docs/ROADMAP.md` (Milestone 10 marked COMPLETE with dated verification note)
+- `docs/DEVELOPMENT.md` (LangGraph section: Milestone-10 note, expanded test file
+  list, manual-run example prints verification result; new "Verification agent"
+  subsection; 2 new Known issues entries)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout):
+- New Milestone 10 files alone (`test_verification_agent.py` +
+  `test_graph_verification_integration.py`): 30 passed, 0 failed.
+- Full suite, run 3 times for repeatability: **173 passed, 1 skipped, 0 failed** each
+  time. Zero residual rows confirmed via direct SQL after each run.
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-025: Verification's 3-state status (CONFIRMED/REJECTED/INCONCLUSIVE) and its
+supporting-vs-contradicting evidence distinction are full-fidelity only at the
+application layer (`IncidentState`, the `ToolCall` audit trail); persistence reuses
+the existing, unmodified `verification_results`/`verification_result_evidence_links`
+schema exactly as-is (REJECTED/INCONCLUSIVE both map to the existing `REFUTED` value;
+evidence links persist as one flat set) -- zero migrations, zero new tables. Full
+context, alternatives considered, and consequences in `docs/DECISIONS.md`.
+
+### Problems discovered
+- The DB-schema/domain-model mismatch described above (real design tension, resolved
+  via ADR-025 -- see Completed above for the full reasoning).
+- The saturation-check threshold miscalibration (mean vs. max) described above --
+  caught immediately by a test against real scenario data, fixed with a more
+  semantically correct definition, not a tuned-to-pass threshold.
+- Zero other pre-existing tests needed adaptation beyond the two
+  `agent_execution_ids` counts -- notably confirming Milestone 9's own audit
+  conclusion (the disagreement gate needs nothing from a real Verification Agent)
+  held exactly as predicted once real code exercised it.
+
+### Known issues
+- Live Gemini smoke test not run for the Verification agent -- no `GEMINI_API_KEY`
+  in this environment; same documented limitation as Milestones 4/6/7/8, and the
+  code path is proven via triage's existing Gemini integration test.
+- `REJECTED`/`INCONCLUSIVE` are not distinguishable via a direct SQL query against
+  `verification_results.outcome` (both persist as `REFUTED`), and
+  `verification_result_evidence_links` has no supporting-vs-contradicting column --
+  both intentional and documented (ADR-025), not gaps.
+- Carried over, untouched: native-Windows-Postgres port-5432 workaround (Session 2;
+  this session again used the `POSTGRES_PORT=45432` fallback, since 55432 remains
+  inside a Windows-reserved dynamic port range on this machine), Next.js `npm audit`
+  items (Session 1), the `finished_at`-before-`started_at` clock-skew cosmetic issue
+  (Session 7).
+
+### Current project state
+Milestones 0-10 complete per `docs/ROADMAP.md`. Repo has seven commits (`23ee188`
+Milestones 0-2, `b4bb43c` Milestone 3, `cc4a2ac` Milestone 4, `b338b9c` Milestone 5,
+`90f2cac` Milestone 6, `397c7b6` Milestone 7, `d9b4c03` Milestone 8, `a564e18`
+Milestone 9 (docs-only), as of this session's start), pushed to `origin/master`
+(`https://github.com/Hardikshah126/ai-incident-commander`). This session's Milestone
+10 work is **uncommitted**, per no explicit instruction to commit yet. Triage,
+Logs/Metrics/Deployment Investigation, RCA, and Verification are now all real agents
+(6 of 12 graph nodes); Action-Planning, Human-Approval, and Final-Report are still
+Milestone 5 stubs. No RAG, no frontend functionality. The backend still only exposes
+`GET /health` over HTTP -- the graph (including all 6 real agents) is only reachable
+from Python code/tests, not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone
+10 work (review diff, confirm no secrets/generated files staged, conventional commit
+message), and/or (b) begin **Milestone 11: Action Planner + risk tagging**
+(`docs/ROADMAP.md`, Phase 1) -- a *deterministic* rule table (explicitly no LLM call
+in this component, per the roadmap's own objective) mapping a confirmed/rejected
+verification outcome to a candidate action with a risk level, replacing only the
+`action_planning` stub (acceptance criteria: no LLM call; unit tests cover the rule
+table directly; the N+1 scenario yields a sensible recommended action). Do not start
+Milestone 11, or any other milestone, unprompted.

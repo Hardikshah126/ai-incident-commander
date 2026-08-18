@@ -386,19 +386,20 @@ one real call, never in the default `pytest` run.
 schema, loop-bound semantics, and checkpointing approach. No Gemini/network required
 by default (every real node uses `MockProvider` by default via `get_llm_provider()`),
 but running the graph **does** need Postgres up (`docker compose up -d postgres`) --
-as of Milestone 8, `triage`, all three investigation branches, and `rca` are real
-agents that each persist an `AgentExecution` row per call. If Postgres is unreachable
-or `incident_id` doesn't reference a real `Incident` row, each real node degrades
-gracefully instead of crashing (`triage_error`/`BranchResult(status=FAILED)`/
-`rca_error` respectively — see `docs/ARCHITECTURE.md` §3) — but a *meaningful* run
-needs a real `Incident` row first (see below).
+as of Milestone 10, `triage`, all three investigation branches, `rca`, and
+`verification` are real agents that each persist an `AgentExecution` row per call. If
+Postgres is unreachable or `incident_id` doesn't reference a real `Incident` row, each
+real node degrades gracefully instead of crashing (`triage_error`/
+`BranchResult(status=FAILED)`/`rca_error`/`verification_error` respectively — see
+`docs/ARCHITECTURE.md` §3) — but a *meaningful* run needs a real `Incident` row first
+(see below).
 
 Run all the graph tests (Postgres required):
 
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py tests/test_graph_triage_integration.py tests/test_graph_rca_integration.py -v
+pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py tests/test_graph_triage_integration.py tests/test_graph_rca_integration.py tests/test_graph_verification_integration.py -v
 ```
 
 Manually run the graph against a real incident and inspect the result. Use
@@ -408,14 +409,17 @@ data for) to see real evidence retrieved rather than empty branches:
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'candidate-search-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'candidate-search-service'})); print(r.status); print(r.incident_context); [print(b, getattr(r, f'{b}_result').finding, len(getattr(r, f'{b}_result').evidence_ids)) for b in ('logs','metrics','deployment')]; print('hypotheses:', [(h.description, h.confidence, len(h.supporting_evidence_ids)) for h in r.hypotheses]); print(r.final_report.summary)"
+python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'candidate-search-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'candidate-search-service'})); print(r.status); print(r.incident_context); [print(b, getattr(r, f'{b}_result').finding, len(getattr(r, f'{b}_result').evidence_ids)) for b in ('logs','metrics','deployment')]; print('hypotheses:', [(h.description, h.confidence, len(h.supporting_evidence_ids)) for h in r.hypotheses]); vr = r.verification_result; print('verification:', vr.status if vr else None, vr.confirmed if vr else None, len(vr.observation_ids) if vr else 0); print(r.final_report.summary)"
 ```
 
 Force specific routing paths via the test-only control fields on `IncidentState`
 (`app/graph/state.py` — real agents will never read these, they exist only because no
-real verification agent produces real confidence/failures yet; `rca` itself always
-runs for real even under `force_low_confidence_until_iteration` -- only the routing
-confidence it produces is overridden, see `app.graph.nodes.make_rca_node`):
+real action-planning agent produces real risk/remediation decisions yet; `rca` and
+`verification` both always run for real even under
+`force_low_confidence_until_iteration` -- only the *routing* confidence/behavior is
+overridden afterward (verification is skipped entirely only when `state.disagreement`
+is still `True` at the point the gate routes to it -- see `app.graph.nodes.make_rca_node`
+/ `make_verification_node`):
 
 ```python
 IncidentState(incident_id=..., raw_trigger={...}, force_branch_failures=["deployment"])
@@ -472,6 +476,23 @@ boundary only):
 .venv\Scripts\Activate.ps1
 cd backend
 pytest tests/test_rca_agent.py tests/test_graph_rca_integration.py -v
+```
+
+### Verification agent (`app/agents/verification.py`, Milestone 10)
+
+See `docs/ARCHITECTURE.md` §3 "Verification Agent" for the full design (fixed,
+6-observation deployment/metrics verification procedure re-queried fresh from the SPE
+via the reused `app.tools.spe_tools` wrappers; evidence-citation-label validation
+reusing ADR-022; status/confidence consistency enforcement, ADR-025) and "RCA evidence
+vs. verification observations" for why these are two distinct evidence chains, not one.
+
+Run just the verification agent unit tests (real Postgres + the real SPE, `MockProvider`
+for the LLM boundary only):
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_verification_agent.py tests/test_graph_verification_integration.py -v
 ```
 
 ---
@@ -536,3 +557,16 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   remains completely unchanged, deterministic, and based only on `len(findings)` /
   `overall_confidence` — see ADR-024). Both are intentional, not gaps introduced by
   this milestone.
+- Live Gemini smoke test not run for the Verification agent (Milestone 10) — no
+  `GEMINI_API_KEY` in this environment; same documented limitation as Milestones
+  4/6/7/8, and verification uses the exact same `LLMProvider.generate_structured` code
+  path triage's existing `@pytest.mark.integration` test already exercises live.
+- Verification's `REJECTED`/`INCONCLUSIVE` statuses both persist as
+  `VerificationOutcome.REFUTED` (the existing DB enum has no third value), and
+  `verification_result_evidence_links` has no supporting-vs-contradicting distinction
+  (unlike `hypothesis_evidence_links`) — the full-fidelity 3-state status and the
+  supporting/contradicting split are preserved in `IncidentState`/the `ToolCall` audit
+  trail, not queryable directly from those two columns/tables via plain SQL. Deliberate
+  (`docs/DECISIONS.md` ADR-025, no schema changes made this milestone), not an
+  oversight — flagging here so a future reviewer doesn't "fix" it without reading the
+  ADR first.

@@ -314,10 +314,42 @@ MVP = Phase 0 + Phase 1 milestones below.
   required for this milestone.
 
 ### Milestone 10: Verification Agent
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Dependencies:** Milestone 9.
 - **Acceptance criteria:** produces a persisted `VerificationResult`; can both confirm
   and (in a constructed test case) refute a hypothesis.
+- **Verified 2026-08-18:** `app/agents/verification.py` replaces only the
+  `verification` stub. Selects the highest-confidence *viable* hypothesis from RCA's
+  output (re-validated against the database, not blindly trusted from in-memory
+  state — existence, meaningful description, confidence in [0,1], resolvable evidence
+  references); runs a fixed, bounded, deterministic verification procedure that
+  re-queries the real N+1 SPE scenario directly (`app.tools.spe_tools.query_deployments`/
+  `query_metrics`, reused verbatim — no duplicate query implementation) for deployment
+  timing, query-volume amplification, DB connection saturation, latency increase,
+  error increase, and temporal correlation — always exactly 6 real, labeled ("V1".."V6")
+  observations, persisted as `Evidence` rows before the LLM ever sees any of it.
+  Confirmed against real scenario data directly: query-volume amplification factor
+  >2×, DB connection utilization reaches ≥90% after deployment, latency and error rate
+  both increase after deployment. Evidence citation reuses ADR-022's label-validation
+  mechanism (hallucinated citations dropped, never persisted); `confirmed`/`unresolved`
+  are derived deterministically from a bounded `CONFIRMED`/`REJECTED`/`INCONCLUSIVE`
+  status, never a separate LLM-reported boolean; a CONFIRMED/REJECTED verdict with no
+  validated evidence of the matching kind is downgraded to INCONCLUSIVE and
+  confidence-clamped (ADR-025, same principle as RCA's ADR-024). `VerificationResult`
+  persists via the existing, unmodified `HypothesisRepository`/`verification_results`/
+  `verification_result_evidence_links` schema — no new tables, no migrations (ADR-025
+  documents how the richer 3-state/supporting-vs-contradicting domain model maps onto
+  the existing, coarser schema). The existing, unchanged (Milestone 5/9) disagreement
+  gate still fully controls when verification runs at all — confirmed via a dedicated
+  test that forcing persistent disagreement never produces a `VERIFICATION`
+  `AgentExecution` row. 30 new tests (27 agent-level in `test_verification_agent.py` +
+  3 graph-level in `test_graph_verification_integration.py`, plus 2 pre-existing
+  `agent_execution_ids`-count assertions updated for the 6th real node) — full backend
+  suite (Milestones 2–10): **173 passed, 1 skipped, 0 failed**, run 3× for
+  repeatability with zero residual DB rows. Live Gemini smoke test: not run — no
+  `GEMINI_API_KEY` in this environment (same carried-over caveat as Milestones
+  4/6/7/8); verification uses the exact same `GeminiProvider` code path triage's
+  existing integration test already exercises.
 
 ### Milestone 11: Action Planner + risk tagging
 - **Status:** NOT_STARTED

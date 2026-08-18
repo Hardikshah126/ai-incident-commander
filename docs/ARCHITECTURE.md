@@ -2,13 +2,13 @@
 
 **Status: partially implemented.** §5 (persistence model, Milestone 2), §8 (Simulated
 Production Environment, Milestone 3), §6 (LLM provider abstraction, Milestone 4), §3
-(agent graph, Milestone 5 skeleton — 5 of 12 nodes now real: `triage` since Milestone
-6, the 3 investigation branches since Milestone 7, `rca` since Milestone 8), the Tools
-boundary (§3, Milestone 7), and 5 of 7 rows of §4 (Milestone 6–8) are implemented — see
-`docs/ROADMAP.md` for what's built vs. still target-only. The rest of §4
-(Verification agent reasoning, Action Planner) remains the *target* architecture that
-Milestone 9+ must converge on. Update this file only when the actual architecture
-changes, per the Session End Protocol in `CLAUDE.md`.
+(agent graph, Milestone 5 skeleton — 6 of 12 nodes now real: `triage` since Milestone
+6, the 3 investigation branches since Milestone 7, `rca` since Milestone 8,
+`verification` since Milestone 10), the Tools boundary (§3, Milestone 7), and 6 of 7
+rows of §4 (Milestone 6–10) are implemented — see `docs/ROADMAP.md` for what's built
+vs. still target-only. The rest of §4 (Action Planner) remains the *target*
+architecture that Milestone 11+ must converge on. Update this file only when the
+actual architecture changes, per the Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -159,7 +159,7 @@ collected so far, findings so far, hypotheses so far, retry/loop counters (to bo
 disagreement loop), and the current node's structured output. All of this is a Pydantic
 model, not a free-form dict.
 
-### Implementation (Milestone 5 skeleton; Milestones 6–8 make 5 of 12 nodes real)
+### Implementation (Milestone 5 skeleton; Milestones 6–10 make 6 of 12 nodes real)
 
 **Nodes** (`app/graph/nodes.py`), matching the diagram above 1:1, plus one loop-support
 node: `triage` (**real** — `app.agents.triage`, Milestone 6), `logs_investigation` /
@@ -168,31 +168,37 @@ node: `triage` (**real** — `app.agents.triage`, Milestone 6), `logs_investigat
 Milestone 7; structurally parallel — each is its own node with its own incoming/
 outgoing edges, not a loop inside one node), `evidence_aggregation` (still a Milestone
 5 stub — deterministic, no LLM/DB, unchanged since Milestone 5), `rca` (**real** —
-`app.agents.rca`, Milestone 8), `disagreement_gate`, `prepare_reinvestigation`
-(increments the iteration counter and re-triggers the 3 investigation nodes — the
-"route back to investigation agents" arrow in the diagram; every node from
-`disagreement_gate` onward is still a Milestone 5 stub), `verification`,
-`action_planning`, `human_approval`, `final_report`.
+`app.agents.rca`, Milestone 8), `disagreement_gate` (deterministic, unchanged since
+Milestone 5 — verified against Milestone 9's own acceptance criteria and found to
+already satisfy them without modification, see `docs/ROADMAP.md` Milestone 9),
+`prepare_reinvestigation` (increments the iteration counter and re-triggers the 3
+investigation nodes — the "route back to investigation agents" arrow in the diagram),
+`verification` (**real** — `app.agents.verification`, Milestone 10; every node from
+`action_planning` onward is still a Milestone 5 stub), `action_planning`,
+`human_approval`, `final_report`.
 
 **State** (`IncidentState`, `app/graph/state.py`) is workflow-execution state, not a
 copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. `incident_context`
 (`TriageResult`, Milestone 6), `findings`/`*_result.finding` (`Finding`, Milestone 7),
-and `hypotheses` (`RCAHypothesis`, Milestone 8) now hold real agent output backed by
-real persisted rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
+`hypotheses` (`RCAHypothesis`, Milestone 8), and `verification_result`
+(`VerificationResult`, Milestone 10) now hold real agent output backed by real
+persisted rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
 `BranchResult.evidence_ids`, `RCAHypothesis.hypothesis_id`,
-`RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`).
-`VerificationResult`/`Action`/`Report` stub sub-models remain stand-ins until Milestone
-9+ makes Verification/Action-Planning/Human-Approval real, deliberately field-named
-differently from their DB counterparts (`summary` not `finding_text`, ...) so neither
-is ever mistaken for the other. `agent_execution_ids` is the one field with a reducer
+`RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`,
+`VerificationResult.hypothesis_id`,
+`VerificationResult.supporting_evidence_ids`/`contradicting_evidence_ids`/
+`observation_ids`). `Action`/`Report` stub sub-models remain stand-ins until Milestone
+11+ makes Action-Planning/Human-Approval real, deliberately field-named differently
+from their DB counterparts (`summary` not `finding_text`, ...) so neither is ever
+mistaken for the other. `agent_execution_ids` is the one field with a reducer
 (`Annotated[list[UUID], operator.add]`) — it's the only field genuinely written by
 multiple parallel nodes in the same superstep; every other list field is written by
-exactly one node, so no other reducers are needed. `triage_error`/`rca_error` are a
-matched pair — each real node that can degrade gracefully instead of crashing the
-graph gets its own dedicated error field, deliberately separate from `errors` (owned
-entirely by `evidence_aggregation_node`, overwritten every pass), so a triage or RCA
-failure is never silently clobbered by a later aggregation pass in the reinvestigation
-loop.
+exactly one node, so no other reducers are needed. `triage_error`/`rca_error`/
+`verification_error` are a matched set — each real node that can degrade gracefully
+instead of crashing the graph gets its own dedicated error field, deliberately
+separate from `errors` (owned entirely by `evidence_aggregation_node`, overwritten
+every pass), so a triage, RCA, or verification failure is never silently clobbered by
+a later aggregation pass in the reinvestigation loop.
 
 **Bounded disagreement loop:** `disagreement_gate` is deterministic — disagreement is
 declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
@@ -200,10 +206,14 @@ declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
 at 0 (the initial pass) and increments by 1 each time `prepare_reinvestigation` fires;
 the routing function force-proceeds to `verification` once
 `investigation_iteration >= max_investigation_iterations` (default 2 — i.e. up to 2
-retries, 3 investigation passes total), regardless of whether disagreement resolved,
-and `verification` records this explicitly (`unresolved=True`, `confirmed=False`, a
-summary naming the unresolved disagreement) rather than silently proceeding as if
-verified.
+retries, 3 investigation passes total), regardless of whether disagreement resolved.
+This is also the literal mechanism behind "verification only executes once the gate
+routes forward" (Milestone 10's own requirement): `make_verification_node` checks
+`state.disagreement` itself, and only calls the real agent when it is `False` (gate
+genuinely satisfied); when the gate force-proceeded with disagreement still `True`,
+verification produces the same explicit unresolved result it always has
+(`unresolved=True`, `confirmed=False`, a summary naming the unresolved disagreement)
+without ever calling the LLM or the SPE — see the Verification Agent subsection below.
 
 **Failure handling:** each investigation branch reports its own
 `BranchResult(status=SUCCEEDED|FAILED, ...)`; `evidence_aggregation` reads all three
@@ -218,31 +228,36 @@ explicit `overall_confidence=0.0` rather than crashing the graph or leaving a st
 confidence in place — `0.0` reliably fails `disagreement_gate`'s threshold check,
 so a failed RCA pass is routed exactly like a genuinely low-confidence one (loop back
 if iterations remain, otherwise proceed to verification with the disagreement left
-explicitly unresolved).
+explicitly unresolved). If verification itself fails (SPE tool failure, LLM failure,
+malformed response, or persistence failure), `make_verification_node`'s identical
+outer safety net sets `verification_error` and an explicit `INCONCLUSIVE`/
+`unresolved=True` result — the graph never reports a successful verification after an
+internal failure.
 
 **Checkpointing:** `app/graph/checkpoint.py`'s `new_checkpointer()` — LangGraph's
 built-in `InMemorySaver`, process-local only. No Redis (see ADR-020); Redis-backed
 checkpointing remains a documented future option in §5's Redis usage list, not
 implemented until a milestone actually needs cross-restart/long-lived resumption.
 
-**Boundaries:** every node except the 5 real ones still imports nothing from
+**Boundaries:** every node except the 6 real ones still imports nothing from
 `app/db/`, `app/repositories/`, `app/llm/`, `app/spe/`, or `app/tools/`. Each real
 agent's implementation lives entirely in its own `app/agents/<name>.py` module (only
-imports `LLMProvider`, the relevant repositories, and — for investigation agents —
-`app/tools/spe_tools.py`; never a concrete provider, never a `Session`, never SPE
-internals, and — for RCA — never `app/graph` at all, since it reasons only over
-already-persisted `Finding`/`Evidence` rows via repositories, not over `IncidentState`
-or `BranchResult` directly; see the RCA Agent subsection below). The one place
-`app/graph/` itself touches infrastructure is `graph.py`'s `build_graph`, which wires
-a real `LLMProvider` (`get_llm_provider()`, Milestone 4), a `ScenarioEnvironment`
-(`NPlusOneScenario()` by default, Milestone 3/ADR-023), and a DB session factory
-(`SessionLocal`) into `nodes.make_triage_node` / `nodes.make_investigation_node` /
-`nodes.make_rca_node` at graph-construction time — this is the composition root, not a
-node body containing infrastructure logic. `make_investigation_node` is one shared
-factory parametrized by which agent's run-function to call, since the wiring (persist
-the execution, catch the branch's own failure, build a `BranchResult`) is identical
-across all three investigation branches — only each agent's own module decides what
-tool to call and what prompt to build.
+imports `LLMProvider`, the relevant repositories, and — for investigation and
+verification agents — `app/tools/spe_tools.py`; never a concrete provider, never a
+`Session`, never SPE internals, and — for RCA — never `app/graph` at all, since it
+reasons only over already-persisted `Finding`/`Evidence` rows via repositories, not
+over `IncidentState` or `BranchResult` directly; see the RCA Agent subsection below).
+The one place `app/graph/` itself touches infrastructure is `graph.py`'s
+`build_graph`, which wires a real `LLMProvider` (`get_llm_provider()`, Milestone 4), a
+`ScenarioEnvironment` (`NPlusOneScenario()` by default, Milestone 3/ADR-023), and a DB
+session factory (`SessionLocal`) into `nodes.make_triage_node` /
+`nodes.make_investigation_node` / `nodes.make_rca_node` / `nodes.make_verification_node`
+at graph-construction time — this is the composition root, not a node body containing
+infrastructure logic. `make_investigation_node` is one shared factory parametrized by
+which agent's run-function to call, since the wiring (persist the execution, catch the
+branch's own failure, build a `BranchResult`) is identical across all three
+investigation branches — only each agent's own module decides what tool to call and
+what prompt to build.
 
 ### Triage Agent (`app/agents/triage.py`, Milestone 6)
 
@@ -396,6 +411,95 @@ skips a real investigation call entirely — RCA always actually runs for real; 
 value used for routing is overridden afterward, so the real hypothesis-generation and
 evidence-linking behavior is still exercised on every graph-level test run.
 
+### Verification Agent (`app/agents/verification.py`, Milestone 10)
+
+Answers a different question from RCA's: RCA asks "what might have caused this?" by
+reasoning over already-persisted findings/evidence; verification asks "can we test
+whether that explanation is consistent with observable evidence?" by going back to the
+Milestone 3 SPE — through the same typed `app.tools.spe_tools.query_deployments`/
+`query_metrics` wrappers the investigation agents use (no duplicate query
+implementation) — and running a small, fixed, deterministic procedure specifically
+chosen to corroborate or refute *one* hypothesis, before ever asking the LLM anything.
+This is also the module's core anti-hallucination boundary, split into three
+explicitly separate stages: (1) real observations, retrieved and computed by
+application code; (2) LLM interpretation of those observations; (3) a final status
+derived deterministically from that interpretation, never trusted as a raw boolean.
+
+- **Hypothesis selection (`select_hypothesis_to_verify`):** the highest-confidence
+  *viable* hypothesis from `IncidentState.hypotheses`, never blindly the highest
+  confidence in the raw list. Viability is re-checked against the database rather than
+  trusted from the in-memory object (state can be checkpointed/deserialized between
+  graph passes): the hypothesis must actually be persisted for this incident, have a
+  non-empty description, have confidence genuinely in `[0, 1]`, and every evidence id
+  it cites must still resolve to a real `Evidence` row. No viable candidate → an
+  explicit `INCONCLUSIVE` result with `hypothesis_id=None` — never an invented
+  hypothesis, and (since `verification_results.hypothesis_id` is `NOT NULL`) nothing
+  is persisted to that table in this case, only the `AgentExecution` recording that
+  selection was attempted and found nothing viable.
+- **Verification procedure (`build_verification_package`):** always exactly 6 real
+  observations, each persisted as its own `Evidence` row (`source="verification"`,
+  distinguishing it from investigation agents' `"logs"`/`"metrics"`/`"deployment"`
+  evidence — see "RCA evidence vs. verification observations" below) and labeled
+  "V1".."V6" before the LLM ever sees any of it: one `query_deployments` call (the
+  temporal anchor for everything else) plus one `query_metrics` call each for
+  `db_query_count` (query-volume amplification), `db_connection_utilization_pct`
+  (connection saturation), `latency_p99_ms` (latency increase), and `error_rate`
+  (error increase), plus one derived temporal-correlation summary. Deterministic,
+  plain-Python before/after relationships (CLAUDE.md §5) are computed for each metric
+  around the deployment-time anchor — mean before vs. after, whether it increased,
+  amplification factor (`after_mean / before_mean`, "amplified" at ≥2×), and (for
+  connection saturation specifically) the post-deployment *max*, not just the mean,
+  since a gradually-ramping metric can have a modest average while still genuinely
+  reaching a saturated level ("saturated" at ≥90%). The LLM interprets these
+  already-computed facts; it never recomputes them.
+- **Evidence citation, reusing ADR-022's mechanism:** `VerificationContent.supporting_evidence_refs`/
+  `contradicting_evidence_refs` cite "V_n" labels from the package's own label→
+  `Evidence.id` map; a label the model invents that doesn't match anything shown to it
+  is silently dropped, never linked (`backend/tests/test_verification_agent.py::test_hallucinated_citation_is_dropped_not_persisted`).
+- **Status consistency, never a raw LLM boolean (ADR-025):** `VerificationContent` has
+  no `confirmed` field at all — only a bounded `status` (`CONFIRMED`/`REJECTED`/
+  `INCONCLUSIVE`, `app.agents.verification.VerificationStatus`). Application code
+  derives `confirmed`/`unresolved` purely from `status`
+  (`CONFIRMED→confirmed=True`, `REJECTED`/`INCONCLUSIVE→confirmed=False`,
+  `INCONCLUSIVE→unresolved=True`), so there is no separate boolean the model could
+  report inconsistently. A `CONFIRMED` verdict with zero validated supporting
+  citations, or a `REJECTED` verdict with zero validated contradicting citations, is
+  downgraded to `INCONCLUSIVE` and its confidence clamped to
+  `MAX_CONFIDENCE_WITHOUT_VALIDATED_OBSERVATIONS` (0.2) — the same
+  don't-trust-an-unsupported-strong-claim principle as RCA's confidence clamp
+  (ADR-024), applied to verification.
+
+**RCA evidence vs. verification observations:** these are deliberately different
+things, not two names for the same data. RCA evidence (`Evidence.source` = `"logs"`/
+`"metrics"`/`"deployment"`) is what the *investigation* agents retrieved once, during
+the initial (or a looped) investigation pass, and is what RCA reasons over
+secondhand — it never re-queries the SPE itself. Verification observations
+(`Evidence.source = "verification"`) are retrieved *fresh*, specifically to test one
+selected hypothesis, via a targeted, fixed, deployment-anchored procedure — not a
+repeat of the original investigation. The same underlying SPE data can appear in both
+(e.g. the same deployment event), but they are independent evidence chains with
+independent `AgentExecution`/`ToolCall` provenance, which is exactly what makes
+verification a genuine independent check rather than RCA re-reading its own homework.
+
+Persistence: a real `AgentExecution` (`agent_name=VERIFICATION`) per call; the 6
+observation-gathering `ToolCall`s (`spe.query_deployments`/`spe.query_metrics`, same
+naming as the investigation agents' tool calls since the same underlying tools are
+called) plus the structured LLM call (`llm.generate_structured`, ADR-021); one
+`VerificationResult` row (only when a hypothesis was actually verified) via the
+existing, unmodified `HypothesisRepository.add_verification_result`, with
+`VerificationResultEvidenceLink` rows for the cited evidence. `REJECTED` and
+`INCONCLUSIVE` both persist as `VerificationOutcome.REFUTED` (the schema's only
+"not confirmed" value) and the supporting/contradicting split persists as one flat
+linked set — the full-fidelity 3-state status and the split are preserved in
+`IncidentState`/the `ToolCall` audit trail, not in new schema (ADR-025; no database
+changes were made for this milestone). Failure handling:
+`app.graph.nodes.make_verification_node` is the same kind of broad outer safety net
+as the other real nodes — a verification failure (SPE tool failure, LLM failure,
+malformed response, or persistence failure) sets `IncidentState.verification_error`
+and an explicit `INCONCLUSIVE`/`unresolved=True` result rather than crashing the graph
+or looking like a successful verification. `state.disagreement` is checked *before*
+any of this runs at all — see "Bounded disagreement loop" above.
+
 ---
 
 ## 4. Agent responsibilities
@@ -407,7 +511,7 @@ evidence-linking behavior is still exercised on every graph-level test run.
 | Metrics Investigation | **LLM + tools — implemented, Milestone 7** | `TriageResult` (or none) | structured `Finding` (source="metrics") from metrics evidence |
 | Deployment Investigation | **LLM + tools — implemented, Milestone 7** | `TriageResult` (or none) | structured `Finding` (source="deployment") from deploy/change evidence |
 | Root Cause Analysis | **LLM — implemented, Milestone 8** | persisted `Finding[]`/`Evidence` (via repositories, not the SPE) | multiple competing `RCAHypothesis[]` with confidence + supporting/contradicting evidence links — see Root Cause Analysis Agent above |
-| Verification | LLM + tools | leading `Hypothesis` | `VerificationResult` (confirmed/refuted + reasoning) |
+| Verification | **LLM + tools — implemented, Milestone 10** | highest-confidence viable `RCAHypothesis` + fresh SPE re-query | `VerificationResult` (CONFIRMED/REJECTED/INCONCLUSIVE + confidence + supporting/contradicting observations + reasoning) — see Verification Agent above |
 | Action Planner | deterministic | verified root cause | `RecommendedAction[]` with risk level |
 
 RAG usage: investigation and root-cause agents may retrieve relevant runbook/knowledge

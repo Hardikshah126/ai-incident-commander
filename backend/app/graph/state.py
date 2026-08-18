@@ -2,18 +2,22 @@
 
 This is workflow-execution state, not a copy of the persistence schema
 (backend/app/db/models.py). `incident_context` (Milestone 6, `TriageResult`),
-`findings`/`*_result.finding` (Milestone 7, `Finding`), and `hypotheses`
-(Milestone 8, `RCAHypothesis`) now hold real agent output, each backed by
-real persisted rows (`AgentExecution`, `ToolCall`, `Evidence`, `Finding`,
-`Hypothesis`, `HypothesisEvidenceLink` -- backend/app/db/models.py)
-referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
+`findings`/`*_result.finding` (Milestone 7, `Finding`), `hypotheses`
+(Milestone 8, `RCAHypothesis`), and `verification_result` (Milestone 10,
+`VerificationResult`) now hold real agent output, each backed by real
+persisted rows (`AgentExecution`, `ToolCall`, `Evidence`, `Finding`,
+`Hypothesis`, `HypothesisEvidenceLink`, `VerificationResult`,
+`VerificationResultEvidenceLink` -- backend/app/db/models.py) referenced by
+id (`agent_execution_ids`, `BranchResult.finding_id`,
 `BranchResult.evidence_ids`, `RCAHypothesis.hypothesis_id`,
-`RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`).
-VerificationResult/Action/Report below are still *Stub stand-ins because
-Verification/Action-Planning/Human-Approval/Final-Report don't have real
-agents yet (Milestone 9+ will replace them one at a time the same way) --
-see docs/DECISIONS.md ADR-020. Stub field names are deliberately different
-from the DB columns they'll eventually be replaced by (`summary` not
+`RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`,
+`VerificationResult.hypothesis_id`,
+`VerificationResult.supporting_evidence_ids`/`contradicting_evidence_ids`/
+`observation_ids`). Action/Report below are still *Stub stand-ins because
+Action-Planning/Human-Approval/Final-Report don't have real agents yet
+(Milestone 11+ will replace them one at a time the same way) -- see
+docs/DECISIONS.md ADR-020. Stub field names are deliberately different from
+the DB columns they'll eventually be replaced by (`summary` not
 `finding_text`, ...) so this is never mistaken for the real schema.
 """
 
@@ -27,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.agents.finding import Finding
 from app.agents.rca import RCAHypothesis
 from app.agents.triage import TriageResult
+from app.agents.verification import VerificationResult
 
 
 class WorkflowStatus(str, enum.Enum):
@@ -64,12 +69,6 @@ class BranchResult(BaseModel):
     error: str | None = None
 
 
-class VerificationResultStub(BaseModel):
-    confirmed: bool
-    unresolved: bool = False
-    summary: str
-
-
 class ActionStub(BaseModel):
     summary: str
     risk: Literal["SAFE", "LOW", "MEDIUM", "HIGH"]
@@ -104,6 +103,12 @@ class IncidentState(BaseModel):
     # same reason: an RCA failure must never be clobbered by a later
     # aggregation pass in the reinvestigation loop.
     rca_error: str | None = None
+    # Set when the Verification Agent itself failed (tool/LLM/persistence
+    # failure) -- same reasoning and pattern as `triage_error`/`rca_error`.
+    # Never set for the "disagreement bound forced proceed, no real
+    # verification attempted" case (see verification_node) -- that is an
+    # orchestration decision, not a verification failure.
+    verification_error: str | None = None
 
     # --- workflow status ---
     status: WorkflowStatus = WorkflowStatus.TRIAGE
@@ -140,7 +145,7 @@ class IncidentState(BaseModel):
     max_investigation_iterations: int = 2
 
     # --- verification / action / approval / report ---
-    verification_result: VerificationResultStub | None = None
+    verification_result: VerificationResult | None = None
     recommended_actions: list[ActionStub] = Field(default_factory=list)
     approval_status: ApprovalStatus = ApprovalStatus.PENDING
     final_report: ReportStub | None = None

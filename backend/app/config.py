@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     # "gemini" (and GEMINI_API_KEY) to use the real provider.
     llm_provider: Literal["mock", "gemini"] = "mock"
     gemini_api_key: SecretStr = SecretStr("")
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-2.5-flash"
 
     model_config = SettingsConfigDict(extra="ignore")
 

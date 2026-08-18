@@ -282,12 +282,36 @@ MVP = Phase 0 + Phase 1 milestones below.
   Milestone 7's investigation agents.
 
 ### Milestone 9: Disagreement/confidence gate + bounded re-investigation loop
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Objective:** Deterministic logic (not an LLM) that decides proceed-vs-loop-back.
 - **Dependencies:** Milestone 8.
 - **Acceptance criteria:** unit-testable in isolation from any LLM; loop is provably
   bounded (max iterations enforced); a real run on the N+1 scenario reaches
   verification without hitting the bound.
+- **Verified 2026-08-18 (audit only, no implementation added):** All three acceptance
+  criteria were already satisfied by `disagreement_gate_node`/
+  `route_after_disagreement_gate` (`app/graph/nodes.py`), implemented at Milestone 5
+  (`docs/DECISIONS.md` ADR-020) and left unchanged through Milestones 6-8 as triage,
+  the investigation agents, and RCA each became real — confirmed by re-reading the
+  current implementation and re-running the existing tests, not by writing new code.
+  Deterministic/LLM-free: both functions are pure `IncidentState -> dict|str`
+  transforms with no `app.llm`/`app.db`/`app.repositories`/`app.spe` imports.
+  Bounded: `test_graph_disagreement_loop.py`'s
+  `test_disagreement_loop_is_bounded_at_max_investigation_iterations` and
+  `test_loop_bound_is_configurable_and_respected` (bound=0, 2, 3, each respected
+  exactly); Milestone 8 added a further bounded-under-failure case,
+  `test_graph_rca_integration.py::test_rca_failure_degrades_gracefully_without_crashing_the_graph`
+  (persistent real RCA failure still reaches the bound and terminates cleanly).
+  Reaches verification without hitting the bound on a real N+1 run:
+  `test_agreement_path_never_loops` (`investigation_iteration == 0`,
+  `verification_result.confirmed is True`, against the real `NPlusOneScenario()`) and
+  `test_graph_rca_integration.py::test_graph_produces_persisted_hypotheses_traceable_to_db_rows`
+  (fully-matching real service, real SPE evidence, `status is COMPLETE`, one hypothesis
+  = one pass). Full backend suite re-run unmodified: **143 passed, 1 skipped, 0
+  failed**. Milestone 8's change to *how* `overall_confidence` is computed (ADR-024)
+  does not affect the gate, which only ever reads the resulting `overall_confidence`/
+  `len(findings)` values, never how they were derived — no code changes were made or
+  required for this milestone.
 
 ### Milestone 10: Verification Agent
 - **Status:** NOT_STARTED

@@ -1666,3 +1666,130 @@ untouched by both Milestone 7 and this milestone -- the next session should star
 re-reading that existing implementation against Milestone 9's actual acceptance
 criteria before assuming there is new code to write, rather than duplicating what
 already exists. Do not start Milestone 9, or any other milestone, unprompted.
+
+*(Note: "uncommitted" above became stale later the same day -- Milestone 8 was
+committed as `d9b4c03` and pushed to `origin/master` before Session 10 below began.
+Session log entries are append-only and not retroactively corrected.)*
+
+---
+
+## Session 10
+
+**Date:** 2026-08-18
+
+### Objective
+Audit Milestone 9 (Disagreement/confidence gate + bounded re-investigation loop)
+against its documented acceptance criteria *before* writing any implementation --
+per explicit instruction, determine whether the existing Milestone 5 gate
+implementation already satisfies Milestone 9, and only write new code if a genuine
+gap is found. Read-only: no application code, tests, or other files modified; no
+commit created during the audit itself.
+
+### Completed
+- Re-read the exact Milestone 9 acceptance criteria from `docs/ROADMAP.md`:
+  deterministic (not an LLM) proceed-vs-loop-back logic; unit-testable in isolation
+  from any LLM; loop provably bounded (max iterations enforced); a real run on the
+  N+1 scenario reaches verification without hitting the bound.
+- Re-read `backend/app/graph/nodes.py` (`disagreement_gate_node`,
+  `route_after_disagreement_gate`, `prepare_reinvestigation_node`) and
+  `backend/app/graph/graph.py`'s wiring: confirmed both gate functions are pure,
+  deterministic `IncidentState -> dict|str` transforms with zero imports from
+  `app.llm`/`app.db`/`app.repositories`/`app.spe` -- unchanged since Milestone 5
+  (`docs/DECISIONS.md` ADR-020) through Milestones 6, 7, and 8 successively making
+  triage, the three investigation agents, and RCA real.
+- Cross-checked `docs/DECISIONS.md` ADR-024 (Milestone 8): confirmed in writing that
+  Milestone 8 deliberately did not touch the gate -- only *how*
+  `IncidentState.overall_confidence` is computed upstream changed (now derived from
+  real, persisted RCA hypotheses' confidences, ADR-024), never what the gate itself
+  reads or how it routes.
+- Re-ran the existing tests that exercise the gate, unmodified: all 5 tests in
+  `test_graph_disagreement_loop.py` (agreement path never loops; disagreement
+  resolves after one loop-back; loop bounded under persistent disagreement; bound
+  forces verification with explicit unresolved state; bound is configurable at 0/2/3),
+  plus `test_graph_construction.py`'s node-ordering tests and
+  `test_graph_investigation.py`/`test_graph_rca_integration.py`'s real-N+1-scenario
+  integration tests (including Milestone 8's
+  `test_rca_failure_degrades_gracefully_without_crashing_the_graph`, which exercises
+  the bound under a real RCA-failure mode, not just the forced-low-confidence test
+  control) -- **13/13 passed**, then the full backend suite -- **143 passed, 1
+  skipped, 0 failed**, matching the last committed state exactly.
+- Determined: all three acceptance criteria are already met by the Milestone 5
+  implementation, verified (not newly proven) by existing tests; no new
+  implementation is required. The one nuance flagged in the audit -- no single
+  existing test combines "real, fully-matching-service N+1 run" with an explicit
+  `investigation_iteration == 0` assertion in one place, that combination is only
+  provable by reading two separate tests together -- was judged a test-coverage
+  nicety, not a gap in the milestone's actual acceptance criteria, and per explicit
+  instruction no new test was added solely to close it.
+- Checked `docs/ARCHITECTURE.md` for staleness: its only "Milestone 9" reference
+  ("the rest of §4... remains the target architecture that Milestone 9+ must
+  converge on") is still accurate as written (Verification becomes real at
+  Milestone 10, which is still "9+") -- left unmodified, per instruction not to
+  touch it unless actually inaccurate.
+- Updated `docs/ROADMAP.md`: Milestone 9 marked COMPLETE with a dated verification
+  note (audit-only, no implementation added) citing the exact tests and the
+  143/1/0 suite result.
+
+### Files changed
+- `docs/ROADMAP.md` (Milestone 9 marked COMPLETE with dated verification note)
+- `docs/SESSION_LOG.md` (this entry)
+
+No application code, test files, `docs/ARCHITECTURE.md`, or `docs/DECISIONS.md` were
+modified -- this session added no implementation and no new tests, by design.
+
+### Tests run
+`pytest -v` from `backend/` (Postgres up via Docker Compose, no application code
+touched):
+- Gate-relevant tests alone (`test_graph_disagreement_loop.py`,
+  `test_graph_construction.py`, `test_graph_investigation.py`,
+  `test_graph_rca_integration.py`): 13 passed, 0 failed.
+- Full suite: **143 passed, 1 skipped, 0 failed** -- identical to the last committed
+  Milestone 8 result, confirming nothing regressed and nothing needed to change.
+
+### Test results
+All green. No known-broken code checked in (none was written).
+
+### Decisions made
+None -- no new architectural decision this session; `docs/DECISIONS.md` intentionally
+left unmodified.
+
+### Problems discovered
+None. This was a confirmatory audit: the existing Milestone 5 gate implementation
+was found to already satisfy Milestone 9's acceptance criteria in full, with no
+regressions introduced by Milestones 6-8's successive real-agent work.
+
+### Known issues
+None new. Carried over, untouched: native-Windows-Postgres port-5432 workaround
+(Session 2; this session used the `POSTGRES_PORT=45432` fallback established in
+Session 9's commit turn, since 55432 was still inside a Windows-reserved dynamic
+port range on this machine), Next.js `npm audit` items (Session 1), the
+`finished_at`-before-`started_at` clock-skew cosmetic issue (Session 7), no live
+Gemini test for RCA (Session 9).
+
+### Current project state
+Milestones 0-9 complete per `docs/ROADMAP.md`. Repo has six commits (`23ee188`
+Milestones 0-2, `b4bb43c` Milestone 3, `cc4a2ac` Milestone 4, `b338b9c` Milestone 5,
+`90f2cac` Milestone 6, `397c7b6` Milestone 7, `d9b4c03` Milestone 8, as of this
+session's start), pushed to `origin/master`
+(`https://github.com/Hardikshah126/ai-incident-commander`). This session's
+Milestone 9 work (`docs/ROADMAP.md` + this entry only) is **uncommitted**, per no
+explicit instruction to commit yet -- and, uniquely among milestones so far, there is
+no application-code diff to review before that commit, since none was written.
+Triage, Logs/Metrics/Deployment Investigation, and RCA remain the 5 real graph nodes;
+Verification, Action-Planning, Human-Approval, and Final-Report are still Milestone 5
+stubs, now confirmed (not just assumed) to sit behind an already-correct, already-
+bounded gate. No RAG, no frontend functionality.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone 9
+documentation-only update (review diff, confirm only `docs/ROADMAP.md` and
+`docs/SESSION_LOG.md` changed, conventional commit message -- e.g. `docs: mark
+milestone 9 complete`, not `feat:`, since no implementation changed), and/or (b)
+begin **Milestone 10: Verification Agent** (`docs/ROADMAP.md`, Phase 1) -- the first
+new real agent since RCA (Milestone 8): given the leading/all hypotheses RCA
+produced, independently attempt to confirm or refute them, producing a persisted
+`VerificationResult` (acceptance criteria: produces a persisted `VerificationResult`;
+can both confirm and, in a constructed test case, refute a hypothesis) -- replacing
+only the `verification` stub, same closure-factory pattern established for every
+real node since Milestone 6, graph topology unchanged. Do not start Milestone 10, or
+any other milestone, unprompted.

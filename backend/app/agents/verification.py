@@ -154,11 +154,12 @@ class VerificationResult(BaseModel):
     observation_ids: list[uuid.UUID] = Field(default_factory=list)
     reasoning_summary: str
     unresolved_questions: list[str] = Field(default_factory=list)
-    # Short display line for app.graph.nodes.final_report_node -- kept as
-    # its own field (rather than reusing reasoning_summary by convention
-    # alone) because the two "verification never really ran" cases
-    # (no viable hypothesis; unresolved disagreement) need custom text here
-    # that isn't a hypothesis's reasoning summary at all.
+    # Short display line -- used directly in the Final Report's narrative
+    # prompt (app.agents.report.build_report_prompt, Milestone 13) -- kept
+    # as its own field (rather than reusing reasoning_summary by
+    # convention alone) because the two "verification never really ran"
+    # cases (no viable hypothesis; unresolved disagreement) need custom
+    # text here that isn't a hypothesis's reasoning summary at all.
     summary: str
 
 

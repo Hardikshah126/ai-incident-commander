@@ -2,21 +2,19 @@
 
 `triage` (Milestone 6), the three investigation branches -- `logs`,
 `metrics`, `deployment` (Milestone 7) -- `rca` (Milestone 8),
-`verification` (Milestone 10), and `action_planning` (Milestone 11) are
-real, LLM-backed nodes; see app.agents.triage / app.agents.logs_investigation /
+`verification` (Milestone 10), `action_planning` (Milestone 11), and
+`final_report` (Milestone 13) are real, LLM-backed nodes; see
+app.agents.triage / app.agents.logs_investigation /
 app.agents.metrics_investigation / app.agents.deployment_investigation /
-app.agents.rca / app.agents.verification / app.agents.action_planner.
-`human_approval` (Milestone 12) is also real, but deliberately makes no LLM
-call at all -- see app.services.approval_service's module docstring for why
-it's a deterministic service rather than an agent. Only `final_report`
-remains a deterministic stub: no LLM calls, no database access, a pure
-function of `IncidentState` that returns a predictable partial update. Real
-report generation (a future milestone) will replace its body without
-changing the graph shape or state contract. `disagreement_gate`/
-`route_after_disagreement_gate` are also deterministic stubs, but
-permanently so -- they are the bounded proceed-vs-loop-back gate itself
-(docs/DECISIONS.md ADR-020), not a stand-in for a future real agent (see
-docs/ROADMAP.md Milestone 9's verification note).
+app.agents.rca / app.agents.verification / app.agents.action_planner /
+app.agents.report. `human_approval` (Milestone 12) is also real, but
+deliberately makes no LLM call at all -- see
+app.services.approval_service's module docstring for why it's a
+deterministic service rather than an agent. Every node is now real.
+`disagreement_gate`/`route_after_disagreement_gate` are deterministic
+stubs, but permanently so -- they are the bounded proceed-vs-loop-back
+gate itself (docs/DECISIONS.md ADR-020), not a stand-in for a future real
+agent (see docs/ROADMAP.md Milestone 9's verification note).
 """
 
 import uuid
@@ -30,15 +28,16 @@ from app.agents.finding import Finding, InvestigationOutcome
 from app.agents.logs_investigation import run_logs_investigation
 from app.agents.metrics_investigation import run_metrics_investigation
 from app.agents.rca import InvestigationBranchOutcome, run_rca_analysis
+from app.agents.report import IncidentReportResult, run_report_generation
 from app.agents.triage import run_triage
 from app.agents.verification import VerificationResult, VerificationStatus, run_verification
+from app.db.models import ApprovalDecision
 from app.graph.state import (
     ApprovalStatus,
     BranchName,
     BranchResult,
     BranchStatus,
     IncidentState,
-    ReportStub,
     WorkflowStatus,
 )
 from app.llm.base import LLMProvider
@@ -47,6 +46,7 @@ from app.repositories.agent_execution_repository import AgentExecutionRepository
 from app.repositories.evidence_repository import EvidenceRepository
 from app.repositories.finding_repository import FindingRepository
 from app.repositories.hypothesis_repository import HypothesisRepository
+from app.repositories.report_repository import ReportRepository
 from app.services.approval_service import submit_approval_decision
 from app.spe.base import ScenarioEnvironment
 
@@ -570,17 +570,88 @@ def make_human_approval_node(session_factory: Callable[[], Session]) -> Callable
     return human_approval_node
 
 
-def final_report_node(state: IncidentState) -> dict:
-    if state.status is WorkflowStatus.FAILED:
-        summary = (
-            f"Investigation of incident {state.incident_id} could not proceed: "
-            f"all investigation branches failed ({'; '.join(state.errors)})."
-        )
-        return {"final_report": ReportStub(summary=summary)}
+def make_final_report_node(
+    llm: LLMProvider, session_factory: Callable[[], Session]
+) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function -- same reasoning as every other real
+    node: the real Final Report agent needs an `LLMProvider` and a DB
+    session. See app.agents.report's module docstring for why its
+    LLM-generated narrative can never corrupt the audited
+    `structured_summary`, which is built entirely by application code.
 
-    summary = (
-        f"Incident {state.incident_id}: "
-        f"{state.verification_result.summary if state.verification_result else 'no verification result'}. "
-        f"{len(state.recommended_actions)} action(s) recommended, approval={state.approval_status}."
-    )
-    return {"status": WorkflowStatus.COMPLETE, "final_report": ReportStub(summary=summary)}
+    Reachable from two edges (see app.graph.graph.build_graph): the normal
+    `human_approval -> final_report` edge (everything upstream ran), and
+    `evidence_aggregation`'s `terminal_failure` edge directly (all
+    investigation branches failed, nothing downstream of them ever ran) --
+    `run_report_generation`'s own `investigation_failed` flag is what
+    distinguishes the two without duplicating that branching here.
+    """
+
+    def final_report_node(state: IncidentState) -> dict:
+        recommended_action = state.recommended_actions[-1] if state.recommended_actions else None
+        approval_decision = (
+            ApprovalDecision(state.approval_status.value)
+            if state.approval_status is not ApprovalStatus.PENDING
+            else None
+        )
+
+        with session_factory() as session:
+            agent_executions = AgentExecutionRepository(session)
+            reports_repo = ReportRepository(session)
+            try:
+                outcome = run_report_generation(
+                    incident_id=state.incident_id,
+                    raw_trigger=state.raw_trigger,
+                    investigation_failed=state.status is WorkflowStatus.FAILED,
+                    errors=state.errors,
+                    triage_result=state.incident_context,
+                    findings=state.findings,
+                    hypotheses=state.hypotheses,
+                    overall_confidence=state.overall_confidence,
+                    disagreement=state.disagreement,
+                    disagreement_reason=state.disagreement_reason,
+                    verification_result=state.verification_result,
+                    recommended_action=recommended_action,
+                    approval_decision=approval_decision,
+                    approval_id=state.approval_id,
+                    approval_decided_at=state.approval_timestamp,
+                    rejection_reason=state.rejection_reason,
+                    evidence_ids=state.evidence_ids,
+                    agent_execution_ids=state.agent_execution_ids,
+                    llm=llm,
+                    agent_executions=agent_executions,
+                    reports=reports_repo,
+                )
+            except Exception as exc:
+                # Broad on purpose -- same documented outer safety net as
+                # every other real node: a report-generation failure (LLM,
+                # malformed response, or persistence) must not crash the
+                # graph, and must never leave the workflow looking
+                # incomplete. The fallback narrative is in-memory only
+                # (report_id=None) -- never a fabricated persisted row.
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                fallback = IncidentReportResult(
+                    report_id=None,
+                    incident_id=state.incident_id,
+                    narrative=f"Report generation failed: {exc}",
+                    structured_summary={},
+                    generated_at=None,
+                )
+                return {
+                    "status": WorkflowStatus.FAILED if state.status is WorkflowStatus.FAILED else WorkflowStatus.COMPLETE,
+                    "final_report": fallback,
+                    "final_report_error": f"final_report: {exc}",
+                }
+            session.commit()
+
+        return {
+            "status": WorkflowStatus.FAILED if state.status is WorkflowStatus.FAILED else WorkflowStatus.COMPLETE,
+            "final_report": outcome.result,
+            "final_report_error": None,
+            "agent_execution_ids": [outcome.execution_id],
+        }
+
+    return final_report_node

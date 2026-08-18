@@ -59,10 +59,16 @@ def test_two_branch_failures_still_continues_with_partial_evidence(
     assert result.status is not WorkflowStatus.FAILED  # partial evidence -> not terminal
 
 
-def test_all_branches_failing_is_a_terminal_failure() -> None:
-    # every branch is forced -> none ever calls a real agent or touches
-    # the database, so no real Incident row is needed here
-    result = run_incident_workflow(_new_state(force_branch_failures=["logs", "metrics", "deployment"]))
+def test_all_branches_failing_is_a_terminal_failure(real_incident_id: uuid.UUID) -> None:
+    # the branches themselves are forced and never touch the database, but
+    # the Final Report agent (Milestone 13) now persists a real,
+    # deterministic failure report on this path -- see
+    # app.agents.report._terminal_failure_report -- so a real, committed
+    # Incident row is needed here (same reasoning as the partial-failure
+    # tests above).
+    result = run_incident_workflow(
+        _new_state(real_incident_id, force_branch_failures=["logs", "metrics", "deployment"])
+    )
 
     assert result.status is WorkflowStatus.FAILED
     assert result.findings == []
@@ -71,7 +77,11 @@ def test_all_branches_failing_is_a_terminal_failure() -> None:
     assert result.hypotheses == []
     assert result.verification_result is None
     assert result.recommended_actions == []
-    # but a final report was still produced, explaining the failure
+    # but a final report was still produced and persisted, explaining the
+    # failure -- deterministically, with no LLM call (see
+    # app.agents.report._terminal_failure_report)
     assert result.final_report is not None
-    assert "could not proceed" in result.final_report.summary
-    assert str(result.incident_id) in result.final_report.summary
+    assert result.final_report_error is None
+    assert result.final_report.report_id is not None
+    assert "could not proceed" in result.final_report.narrative
+    assert str(result.incident_id) in result.final_report.narrative

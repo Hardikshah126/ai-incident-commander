@@ -1,18 +1,23 @@
 # ARCHITECTURE.md — AI Incident Commander
 
-**Status: partially implemented.** §5 (persistence model, Milestone 2, extended
-Milestone 11 and Milestone 12 -- see below), §8 (Simulated Production Environment,
-Milestone 3), §6 (LLM provider abstraction, Milestone 4), §3 (agent graph, Milestone 5
-skeleton — 8 of 12 nodes now real: `triage` since Milestone 6, the 3 investigation
-branches since Milestone 7, `rca` since Milestone 8, `verification` since Milestone 10,
-`action_planning` since Milestone 11, `human_approval` since Milestone 12), the Tools
-boundary (§3, Milestone 7), and all 7 rows of §4 (Milestone 6–11) are implemented — see
-`docs/ROADMAP.md` for what's built vs. still target-only. `human_approval` (Milestone
-12, `app/services/approval_service.py`) is real but deliberately not an agent — a
-deterministic service with zero LLM calls, not one of §4's rows (see that module's
-docstring). What remains target-only is now entirely Milestone 13's report generation
-and Phase 2+. Update this file only when the actual architecture changes, per the
-Session End Protocol in `CLAUDE.md`.
+**Status: MVP complete (Milestones 1–13); Phase 2+ remains target-only.** §5
+(persistence model, Milestone 2, extended Milestones 11–13 -- see below), §8
+(Simulated Production Environment, Milestone 3), §6 (LLM provider abstraction,
+Milestone 4), §3 (agent graph, Milestone 5 skeleton — all 12 nodes now real: `triage`
+since Milestone 6, the 3 investigation branches since Milestone 7, `rca` since
+Milestone 8, `verification` since Milestone 10, `action_planning` since Milestone 11,
+`human_approval` since Milestone 12, `final_report` since Milestone 13), the Tools
+boundary (§3, Milestone 7), and all 7 rows of §4 (Milestone 6–11) are implemented —
+see `docs/ROADMAP.md` for exact per-milestone verification notes. `human_approval`
+(Milestone 12, `app/services/approval_service.py`) and `final_report` (Milestone 13,
+`app/agents/report.py`) are both real but neither is one of §4's 6 fixed agents;
+`human_approval` deliberately makes zero LLM calls (a deterministic service), while
+`final_report` is LLM-backed for narrative prose only — its persisted structured
+record is built entirely by application code, never read back from the model (see
+`docs/DECISIONS.md` ADR-027/ADR-028 respectively). What remains target-only is
+entirely Phase 2+ (additional scenarios, a real HTTP/WebSocket API, a functional
+frontend, RAG, observability). Update this file only when the actual architecture
+changes, per the Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -89,14 +94,21 @@ other, because two of them both involve "logs/metrics/observability":
    - Otherwise, the strongest hypothesis proceeds to verification.
 8. The Verification Agent attempts to confirm or refute the leading hypothesis against
    additional/held-back evidence, producing a `VerificationResult`.
-9. The **Action Planner** (deterministic service, not an LLM) maps the verified root
-   cause to one or more candidate remediation actions, tagged with a risk level, using
-   a rule table — not free-form generation.
-10. Any action above a `SAFE` risk threshold requires a human `Approval` record before
-    it can be marked "executed" (simulated execution only in this project).
-11. An `IncidentReport` is generated (LLM-assisted natural-language summary layered over
-    the fully structured, already-persisted evidence/hypothesis/verification chain) and
-    persisted as the final auditable artifact.
+9. The **Action Planner** maps the confirmed root cause to one recommended remediation
+   action, tagged with a risk level. LLM-backed for *which* action to recommend, with
+   every safety decision (approval gating, confidence ceiling, whether to attempt
+   remediation at all) enforced deterministically in application code — a documented
+   exception to the original "deterministic service" design (`docs/DECISIONS.md`
+   ADR-026).
+10. Any recommended action requires an explicit human `Approval` decision
+    (`app/services/approval_service.py`, a deterministic service with zero LLM calls,
+    Milestone 12) before it could ever be marked "executed" — no execution path exists
+    anywhere in this project; approval only ever records a decision.
+11. An `IncidentReport` is generated and persisted as the final auditable artifact
+    (`app/agents/report.py`, Milestone 13). LLM-backed for narrative prose only — the
+    persisted `structured_summary` (JSONB) is built entirely by application code
+    directly from the same already-persisted evidence/hypothesis/verification/approval
+    chain, never read back from the model (`docs/DECISIONS.md` ADR-028).
 12. State changes at each step are published to a Redis pub/sub channel keyed by
     incident ID; the FastAPI WebSocket endpoint relays them to connected frontend
     clients for live progress updates.
@@ -163,7 +175,7 @@ collected so far, findings so far, hypotheses so far, retry/loop counters (to bo
 disagreement loop), and the current node's structured output. All of this is a Pydantic
 model, not a free-form dict.
 
-### Implementation (Milestone 5 skeleton; Milestones 6–11 make 7 of 12 nodes real)
+### Implementation (Milestone 5 skeleton; Milestones 6–13 make all 12 nodes real)
 
 **Nodes** (`app/graph/nodes.py`), matching the diagram above 1:1, plus one loop-support
 node: `triage` (**real** — `app.agents.triage`, Milestone 6), `logs_investigation` /
@@ -180,40 +192,48 @@ investigation nodes — the "route back to investigation agents" arrow in the di
 `verification` (**real** — `app.agents.verification`, Milestone 10), `action_planning`
 (**real** — `app.agents.action_planner`, Milestone 11), `human_approval` (**real** —
 `app.services.approval_service`, Milestone 12; deliberately not an agent — zero LLM
-calls, see that module's docstring), `final_report` (still a Milestone 5 stub).
+calls, see that module's docstring), `final_report` (**real** — `app.agents.report`,
+Milestone 13; LLM-backed for narrative prose only — see that module's docstring for
+why its structured record can't be corrupted by the model). Every node in the graph is
+now real; `disagreement_gate` is the only permanent deterministic stub, by design.
 
 **State** (`IncidentState`, `app/graph/state.py`) is workflow-execution state, not a
 copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. `incident_context`
 (`TriageResult`, Milestone 6), `findings`/`*_result.finding` (`Finding`, Milestone 7),
 `hypotheses` (`RCAHypothesis`, Milestone 8), `verification_result`
 (`VerificationResult`, Milestone 10), `recommended_actions`
-(`RecommendedActionResult`, Milestone 11), and `approval_status`/`approval_id`/
-`approval_timestamp`/`rejection_reason` (Milestone 12) now hold real output backed by
-real persisted rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
+(`RecommendedActionResult`, Milestone 11), `approval_status`/`approval_id`/
+`approval_timestamp`/`rejection_reason` (Milestone 12), and `final_report`
+(`IncidentReportResult`, Milestone 13) now hold real output backed by real persisted
+rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
 `BranchResult.evidence_ids`, `RCAHypothesis.hypothesis_id`,
 `RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`,
 `VerificationResult.hypothesis_id`,
 `VerificationResult.supporting_evidence_ids`/`contradicting_evidence_ids`/
-`observation_ids`, `RecommendedActionResult.action_id`, `approval_id`).
-`approval_decision_request` (`ApprovalDecisionRequest`,
-`app.services.approval_service`) is the human's input — there is no UI/API yet, so it
-is set explicitly on `IncidentState` before/at graph invocation; `None` always means
-"no decision yet," never an implicit approval. `ReportStub` remains a stand-in until a
-future milestone makes Final-Report real, deliberately field-named differently from
-its DB counterparts (`summary` not `finding_text`, ...) so it's never mistaken for the
-real schema. `agent_execution_ids` is the one field with a reducer
+`observation_ids`, `RecommendedActionResult.action_id`, `approval_id`,
+`IncidentReportResult.report_id`). `approval_decision_request`
+(`ApprovalDecisionRequest`, `app.services.approval_service`) is the human's input —
+there is no UI/API yet, so it is set explicitly on `IncidentState` before/at graph
+invocation; `None` always means "no decision yet," never an implicit approval.
+`final_report` is `IncidentReportResult` (`report_id`, `incident_id`, `narrative`,
+`structured_summary`, `generated_at`) — `report_id`/`generated_at` are `None` only on
+the rare in-memory-only fallback when the report agent's own LLM call fails after
+everything upstream already succeeded (`final_report_error` set in that case); on
+every other path, including terminal investigation failure, it is a real persisted
+`IncidentReport` row. `agent_execution_ids` is the one field with a reducer
 (`Annotated[list[UUID], operator.add]`) — it's the only field genuinely written by
 multiple parallel nodes in the same superstep; every other list field is written by
 exactly one node, so no other reducers are needed. `triage_error`/`rca_error`/
-`verification_error`/`action_planning_error`/`approval_error` are a matched set — each
-real node that can degrade gracefully instead of crashing the graph gets its own
-dedicated error field, deliberately separate from `errors` (owned entirely by
-`evidence_aggregation_node`, overwritten every pass), so a triage, RCA, verification,
-action-planning, or approval failure is never silently clobbered by a later aggregation
-pass in the reinvestigation loop. `approval_error` is also set when the action isn't
-*eligible* for approval yet (missing action, wrong incident, non-confirmed
-verification) — see `app.services.approval_service.submit_approval_decision`'s
-docstring — not only on an outright service failure.
+`verification_error`/`action_planning_error`/`approval_error`/`final_report_error` are
+a matched set — each real node that can degrade gracefully instead of crashing the
+graph gets its own dedicated error field, deliberately separate from `errors` (owned
+entirely by `evidence_aggregation_node`, overwritten every pass), so a triage, RCA,
+verification, action-planning, approval, or report failure is never silently clobbered
+by a later aggregation pass in the reinvestigation loop. `approval_error` is also set
+when the action isn't *eligible* for approval yet (missing action, wrong incident,
+non-confirmed verification) — see
+`app.services.approval_service.submit_approval_decision`'s docstring — not only on an
+outright service failure.
 
 **Bounded disagreement loop:** `disagreement_gate` is deterministic — disagreement is
 declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
@@ -593,6 +613,61 @@ persistence) sets `IncidentState.action_planning_error` and leaves
 `recommended_actions` empty rather than crashing the graph or looking like a plan
 was produced.
 
+### Human Approval (`app/services/approval_service.py`, Milestone 12)
+
+Deliberately not one of §4's 6 agents, and not the Action Planner's kind of exception
+either — a deterministic service that makes **zero LLM calls**. `submit_approval_decision`
+loads the `RecommendedAction` via `ActionRepository`, verifies it belongs to the
+incident, returns any already-persisted `Approval` unchanged (immutable idempotency —
+no DB uniqueness constraint, enforced in application code, ADR-027), verifies
+verification actually `CONFIRMED` a hypothesis, and only then persists a new
+`Approval` from an explicit `ApprovalDecisionRequest` — never auto-approving. It never
+executes the action; no execution path exists anywhere in this codebase. See
+`docs/DECISIONS.md` ADR-027 for why it lives in `app/services/`, not `app/agents/`.
+
+### Final Report Agent (`app/agents/report.py`, Milestone 13)
+
+LLM-backed, but for narrative prose only. `ReportContent` (what the LLM generates) has
+exactly one field, `narrative: str` — no other field exists for the model to fill.
+`build_structured_summary` (pure, deterministic, independently unit-tested) builds the
+entire persisted `IncidentReport.structured_summary` (JSONB — answering the project
+brief's ten questions: what/when/which service/evidence/hypotheses considered/why
+preferred/contradicting evidence/confidence/recommended action/why safe-or-risky)
+directly from the same already-validated `IncidentState` inputs the prompt is built
+from — nothing in it is ever read from the model's response, so an imperfect or
+oddly-phrased narrative can never corrupt the audited record (`docs/DECISIONS.md`
+ADR-028, the same "deterministic code over LLM reasoning" pattern ADR-024 applied to
+RCA confidence, taken to its limit here).
+
+- **Terminal-investigation-failure path calls no LLM at all:** when every investigation
+  branch failed (`WorkflowStatus.FAILED`), there is no finding, hypothesis, or
+  verification for a model to reason about — same principle as
+  `action_planner._escalate_without_calling_the_model`. `_terminal_failure_report`
+  deterministically persists a real `IncidentReport` explaining the failure instead,
+  recording a `report.terminal_failure` `ToolCall` in place of an LLM call.
+- **`preferred` hypothesis marking:** each entry in `structured_summary.hypotheses_considered`
+  carries a deterministic `preferred: bool`, `True` only for the hypothesis
+  `verification_result.hypothesis_id` actually confirmed — never inferred from the
+  model's prose.
+- **Approval decision:** recorded as `"APPROVED"`/`"REJECTED"`/`"PENDING"` in
+  `structured_summary.approval`, taken directly from `IncidentState.approval_status`
+  (`ApprovalDecision`, reused 1:1 with no lossy conversion, same as `RiskLevel`) —
+  never inferred or restated by the model.
+
+Persistence: a real `AgentExecution` (`agent_name=REPORT_GENERATION`, migration
+`cdfd0ba5d16a` — additive enum value, same one-way precedent as
+`defa7817b599`/ACTION_PLANNING) per call, on *every* path including terminal failure
+(two pre-existing failure-handling tests were updated to use a real, committed
+`Incident` row for this reason — the old stub never touched the database at all); one
+`IncidentReport` row (`narrative`, `structured_summary`) via the existing, unmodified
+`ReportRepository.create` — `IncidentReport` already had everything Milestone 13
+needed, no schema change beyond the one enum value. Failure handling:
+`app.graph.nodes.make_final_report_node` is the same kind of broad outer safety net as
+every other real node — a report-generation failure (LLM, malformed response, or
+persistence) sets `IncidentState.final_report_error` and returns an in-memory-only
+fallback (`IncidentReportResult.report_id=None`) rather than crashing the graph or
+fabricating a persisted row.
+
 ---
 
 ## 4. Agent responsibilities
@@ -650,15 +725,17 @@ columns have a `0 <= x <= 1` check constraint.
   constraint on action_id — one-decision-per-action is enforced by
   `app.services.approval_service`, not the schema (ADR-027).
 - `incident_reports` — incident_id (FK, unique — one report per incident), narrative,
-  structured_summary (JSONB), generated_at
+  structured_summary (JSONB), generated_at. Populated for real since Milestone 13
+  (`app/agents/report.py`) — no schema change was needed; this table already had
+  everything the real report required (ADR-028).
 - `runbook_chunks` — content, embedding (`pgvector`, 384 dimensions — see
   `docs/DECISIONS.md` ADR-016), source, created_at
 
 FK ownership follows the three investigation-lifecycle chains directly: incidents own
-`agent_executions`, `hypotheses`, and `recommended_actions`; `findings` and
-`tool_calls`/`evidence` hang off `agent_executions` (not directly off `incidents`);
-`verification_results` hang off `hypotheses`; `approvals` hang off
-`recommended_actions`.
+`agent_executions`, `hypotheses`, `recommended_actions`, and `incident_reports`
+(one-to-one); `findings` and `tool_calls`/`evidence` hang off `agent_executions` (not
+directly off `incidents`); `verification_results` hang off `hypotheses`; `approvals`
+hang off `recommended_actions`.
 
 Repository/DAO layer (`backend/app/repositories/`): one class per natural aggregate —
 `IncidentRepository`, `AgentExecutionRepository` (+ tool_calls),

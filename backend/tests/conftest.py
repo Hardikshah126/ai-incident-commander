@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.agents.action_planner import ActionPlanContent
 from app.agents.finding import FindingContent
 from app.agents.rca import RCAHypothesisContent, RCAResultContent
+from app.agents.report import ReportContent
 from app.agents.triage import Severity, TriageResult
 from app.agents.verification import VerificationContent, VerificationStatus
 from app.config import get_settings
@@ -104,7 +105,10 @@ class _CoherentMockProvider(MockProvider):
     non-CONFIRMED verification short-circuits to a deterministic escalation
     with no LLM call at all), so this fixture's `VerificationContent`
     branch above already guarantees an `ActionPlanContent` call happens on
-    the agreement path.
+    the agreement path. The Final Report agent (Milestone 13) always calls
+    the LLM on any non-terminal-failure path (its narrative is the only
+    thing it ever asks the model for -- see app.agents.report), so a
+    `ReportContent` branch is needed here too.
     """
 
     def __init__(
@@ -169,6 +173,8 @@ class _CoherentMockProvider(MockProvider):
                     rollback_plan="coherent test-fixture rollback plan",
                     confidence=self._finding_confidence,
                 )
+            elif schema is ReportContent:
+                self.next_data = ReportContent(narrative="coherent test-fixture incident report narrative")
         return super().generate_structured(prompt, schema, system_prompt=system_prompt)
 
 

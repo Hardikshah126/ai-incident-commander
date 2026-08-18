@@ -19,12 +19,11 @@ backend/app/db/models.py) referenced by id (`agent_execution_ids`,
 `approval_status`/`approval_id`/`approval_timestamp`/`rejection_reason`
 (Milestone 12, `app.services.approval_service`) now hold a real, persisted
 human decision -- see that module's docstring for why it is a deterministic
-*service*, not an agent. `ReportStub` below is still a stub stand-in
-because Final-Report doesn't have a real agent yet (a future milestone will
-replace it the same way) -- see docs/DECISIONS.md ADR-020. Its field names
-are deliberately different from the DB columns it will eventually be
-replaced by (`summary` not `finding_text`, ...) so this is never mistaken
-for the real schema.
+*service*, not an agent. `final_report` (Milestone 13, `IncidentReportResult`,
+`app.agents.report`) now holds a real, persisted `IncidentReport` row,
+completing every stage of the graph -- see that module's docstring for why
+its narrative can never corrupt the audited record even though it is
+LLM-generated.
 """
 
 import enum
@@ -38,6 +37,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.agents.action_planner import RecommendedActionResult
 from app.agents.finding import Finding
 from app.agents.rca import RCAHypothesis
+from app.agents.report import IncidentReportResult
 from app.agents.triage import TriageResult
 from app.agents.verification import VerificationResult
 from app.services.approval_service import ApprovalDecisionRequest
@@ -76,10 +76,6 @@ class BranchResult(BaseModel):
     finding_id: uuid.UUID | None = None
     evidence_ids: list[uuid.UUID] = Field(default_factory=list)
     error: str | None = None
-
-
-class ReportStub(BaseModel):
-    summary: str
 
 
 class IncidentState(BaseModel):
@@ -130,6 +126,13 @@ class IncidentState(BaseModel):
     # error. Same reasoning and pattern as
     # `triage_error`/`rca_error`/`verification_error`/`action_planning_error`.
     approval_error: str | None = None
+    # Set when the Final Report agent's own LLM call failed (after
+    # everything upstream already succeeded) -- same reasoning and pattern
+    # as every other `<stage>_error` field. Never set on the terminal-
+    # investigation-failure path (see app.agents.report -- that path
+    # deterministically persists a real report explaining the failure, no
+    # LLM call is even attempted, so there is nothing to fail).
+    final_report_error: str | None = None
 
     # --- workflow status ---
     status: WorkflowStatus = WorkflowStatus.TRIAGE
@@ -180,7 +183,7 @@ class IncidentState(BaseModel):
     approval_id: uuid.UUID | None = None
     approval_timestamp: datetime | None = None
     rejection_reason: str | None = None
-    final_report: ReportStub | None = None
+    final_report: IncidentReportResult | None = None
 
     # --- test-only deterministic controls ---
     # Real branch failure/confidence conditions don't exist yet (no real

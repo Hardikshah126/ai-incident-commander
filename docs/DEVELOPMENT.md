@@ -1,20 +1,24 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestones 1–11 complete.** A Docker Compose stack (Postgres with pgvector,
-Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
-build and run end to end. The backend has a full data model, Alembic migrations, and a
-repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
-integration tests, a deterministic, in-memory Simulated Production Environment (§8)
-for the N+1-query scenario, a provider-agnostic LLM boundary (§6) with a Gemini
-implementation and a deterministic, network-free `MockProvider` (the default — the
-whole project runs at ₹0 with zero Gemini configuration), and a LangGraph
-orchestration graph (§3) whose full agent chain is now real: Triage (Milestone 6) →
-Logs/Metrics/Deployment Investigation (Milestone 7) → Root Cause Analysis
-(Milestone 8) → the bounded disagreement gate (Milestone 5, verified against
-Milestone 9) → Verification (Milestone 10) → Action Planner (Milestone 11, LLM +
-deterministic safety rules — see `docs/DECISIONS.md` ADR-026). Only Human-Approval
-and Final-Report remain Milestone 5 stubs — see `docs/ROADMAP.md` for what Milestone
-12 onward adds.
+**Status: Milestones 1–13 complete — MVP done.** A Docker Compose stack (Postgres with
+pgvector, Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been
+verified to build and run end to end. The backend has a full data model, Alembic
+migrations, and a repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real
+Postgres integration tests, a deterministic, in-memory Simulated Production
+Environment (§8) for the N+1-query scenario, a provider-agnostic LLM boundary (§6)
+with a Gemini implementation and a deterministic, network-free `MockProvider` (the
+default — the whole project runs at ₹0 with zero Gemini configuration), and a
+LangGraph orchestration graph (§3) whose full 12-node chain is now real end to end:
+Triage (Milestone 6) → Logs/Metrics/Deployment Investigation (Milestone 7) → Root
+Cause Analysis (Milestone 8) → the bounded disagreement gate (Milestone 5, verified
+against Milestone 9) → Verification (Milestone 10) → Action Planner (Milestone 11,
+LLM + deterministic safety rules — `docs/DECISIONS.md` ADR-026) → Human Approval
+(Milestone 12, deterministic, zero LLM calls — ADR-027) → Final Report (Milestone 13,
+LLM-backed for narrative prose only, structured record built entirely by application
+code — ADR-028). Verified against one real, metered Gemini 2.5 Flash end-to-end run in
+addition to the full mocked test suite — see "Real Gemini end-to-end run" below. What
+remains is entirely Phase 2+ (additional scenarios, a real HTTP/WebSocket API, a
+functional frontend, RAG, observability) — see `docs/ROADMAP.md`.
 
 ---
 
@@ -523,6 +527,91 @@ cd backend
 pytest tests/test_action_planner.py tests/test_graph_action_planning_integration.py -v
 ```
 
+### Human Approval (`app/services/approval_service.py`, Milestone 12)
+
+See `docs/ARCHITECTURE.md` §3 "Human Approval" and `docs/DECISIONS.md` ADR-027. Zero
+LLM calls — a deterministic service, not an agent, so its tests never need a
+`MockProvider`/`GEMINI_API_KEY` at all.
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_approval_service.py tests/test_graph_human_approval_integration.py -v
+```
+
+### Final Report agent (`app/agents/report.py`, Milestone 13)
+
+See `docs/ARCHITECTURE.md` §3 "Final Report Agent" and `docs/DECISIONS.md` ADR-028.
+The LLM is asked for one field, `narrative: str`, only — the persisted
+`structured_summary` is built entirely by deterministic code from already-persisted
+state, never from the model's response.
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_report_agent.py tests/test_graph_report_integration.py -v
+```
+
+### Real Gemini end-to-end run (full 12-node graph)
+
+A one-off manual check of the *entire* graph against real Gemini — not part of the
+default test suite, not a `pytest` file (no automated real-API test exists for the
+full graph; only Triage has one, "Real Gemini smoke test" above). Requires Postgres up
+and a real `GEMINI_API_KEY` in the process environment (see "Switching to real Gemini"
+above):
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+$env:GEMINI_API_KEY = "<your key>"     # never commit this
+$env:GEMINI_MODEL = "gemini-2.5-flash" # .env.example's default (gemini-2.0-flash) is stale -- see Known issues
+$env:LLM_PROVIDER = "gemini"
+python
+```
+
+```python
+import time, uuid
+from app.db.session import SessionLocal
+from app.repositories.incident_repository import IncidentRepository
+from app.graph import IncidentState, run_incident_workflow
+from app.llm import get_llm_provider
+from app.spe.n_plus_one import NPlusOneScenario
+from app.services.approval_service import ApprovalDecisionRequest
+from app.db.models import ApprovalDecision
+
+with SessionLocal() as s:
+    incident = IncidentRepository(s).create(
+        title="manual e2e", raw_trigger={"service": "candidate-search-service", "severity": "high"}
+    )
+    s.commit()
+    incident_id = incident.id
+
+state = IncidentState(
+    incident_id=incident_id,
+    raw_trigger={"service": "candidate-search-service", "severity": "high"},
+    approval_decision_request=ApprovalDecisionRequest(decision=ApprovalDecision.APPROVED),
+)
+result = run_incident_workflow(state, llm_provider=get_llm_provider(), scenario=NPlusOneScenario())
+print(result.status, result.final_report.narrative)
+
+# clean up afterward -- this is a manual smoke check, not a fixture
+with SessionLocal() as s:
+    incident = IncidentRepository(s).get(incident_id)
+    if incident:
+        s.delete(incident)
+        s.commit()
+```
+
+Last run (2026-08-18, `gemini-2.5-flash`, post investigation-agent-telemetry-fix —
+see Known issues): `WorkflowStatus.COMPLETE`, 8/8 `AgentExecution`s `SUCCEEDED`, 16
+`ToolCall`s, 32 `Evidence` rows, 3 hypotheses, `VerificationStatus.CONFIRMED` at 1.0
+confidence, `LOW`-risk rollback recommendation, `APPROVED`, 84.17s end-to-end latency,
+**20,238 prompt / 3,013 completion / 30,800 total Gemini tokens** (the first complete,
+correctly-instrumented count — see Known issues for why an earlier run's numbers are
+an undercount). Verified directly against Postgres via raw SQL, not just the ORM, that
+the persisted `incident_reports` row and its full chain of referenced rows exist and
+are internally consistent; the incident was deleted afterward.
+
 ---
 
 ## Running the frontend locally without Docker
@@ -625,10 +714,35 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   ...)` call every other real agent already makes, timed with the same
   `time.monotonic()` pattern each of those agents already uses — see
   `docs/ARCHITECTURE.md`'s Investigation agents section and `docs/SESSION_LOG.md` for
-  the full fix. No schema change, no prompt/schema/routing change; a second Gemini
-  end-to-end run to get complete numbers has not been performed as part of this fix.
+  the full fix. No schema change, no prompt/schema/routing change. **Update
+  (Milestone 13):** a second real Gemini end-to-end run was performed after this fix
+  (and after Final Report became real too) and produced complete, correctly
+  instrumented totals for the first time — 20,238 prompt / 3,013 completion / 30,800
+  total tokens across all 8 real Gemini calls — see "Real Gemini end-to-end run"
+  above. The first run's numbers above remain documented as an undercount, not
+  retroactively corrected.
 - `AgentName.ACTION_PLANNING` was added to the Postgres `agent_name` enum via
   `ALTER TYPE ... ADD VALUE` (migration `defa7817b599`), which Postgres cannot
   reverse without recreating the whole enum type — that migration's `downgrade()`
   intentionally leaves the value in place rather than faking reversibility (see the
-  migration's own docstring and ADR-026).
+  migration's own docstring and ADR-026). `AgentName.REPORT_GENERATION` (migration
+  `cdfd0ba5d16a`, Milestone 13) has the same one-way `downgrade()`, same reason.
+- `.env.example`/`app/config.py`'s `GEMINI_MODEL` default (`gemini-2.0-flash`) is
+  confirmed stale — Google returns `404 NOT_FOUND` for it (`This model
+  models/gemini-2.0-flash is no longer available. Please update your code to use
+  models/gemini-3.6-flash...`). `gemini-2.5-flash` was confirmed working via both the
+  Triage smoke test and the full real end-to-end run documented above. Not changed in
+  `.env.example`/`config.py` as part of this milestone (no file-modification of the
+  tracked default was in scope) — override with `$env:GEMINI_MODEL` as shown above
+  until a future session updates the tracked default deliberately.
+- **MVP is complete (Milestones 1–13) but has no HTTP trigger.** The original MVP
+  definition (`docs/ROADMAP.md`) said "triggered via API" — that was never built. The
+  full 12-node graph, including the real end-to-end Gemini run documented above, is
+  only reachable from Python code (`run_incident_workflow`) and the test suite; the
+  backend still only exposes `GET /health` over HTTP. A real API/WebSocket surface is
+  Milestone 15 (Phase 2), not part of this MVP. Flagging explicitly rather than letting
+  "MVP complete" read as "there's a working product to click through" — there isn't
+  one yet.
+- No frontend functionality exists beyond the Milestone 1 placeholder page — out of
+  scope for every milestone through 13 by explicit instruction each time; a functional
+  frontend is Milestone 16 (Phase 2, depends on Milestone 15's API).

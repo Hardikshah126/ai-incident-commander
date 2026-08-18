@@ -671,3 +671,68 @@ is enforced in application code, not the schema
   state conventions. If a future milestone adds concurrent/multi-actor approval access,
   revisiting the "no DB-level uniqueness" choice above is that milestone's own decision
   to make, not an implicit gap in this one.
+
+## ADR-028: Final Report is LLM-backed for narrative prose only -- the persisted
+structured record is built entirely by application code, never read back from the model
+- **Date:** 2026-08-18 (Milestone 13)
+- **Context:** `docs/ROADMAP.md`'s Milestone 13 objective has always read "LLM-assisted
+  natural-language report layered over already-persisted structured state" -- unlike
+  the Action Planner (ADR-026), this is not an override of an earlier deterministic
+  plan; CLAUDE.md §5 separately lists "natural-language report generation" among the
+  explicitly allowed LLM uses. The acceptance criteria require the report to answer ten
+  specific questions (what/when/which service/evidence/hypotheses considered/why
+  preferred/contradicting evidence/confidence/recommended action/why safe-or-risky)
+  "traceably from persisted data" -- i.e. auditable, not just readable.
+- **Alternatives considered:**
+  - Ask the LLM to generate the entire report, including a structured summary object,
+    the way Triage/RCA/Verification/Action Planner ask the model for their primary
+    domain object -- rejected: by report time, every judgment call (severity,
+    hypotheses, confirmation, remediation, risk) has already been made and persisted by
+    an earlier stage. There is no new judgment call left for the report to make, only
+    synthesis -- asking the model to also *reconstruct* the structured facts (rather
+    than just narrate them) would be strictly worse for traceability than reading them
+    straight from `IncidentState`, and would reopen exactly the "trust the LLM's
+    self-report" risk CLAUDE.md §5 exists to avoid.
+  - Make the report fully deterministic (a template string built from `IncidentState`,
+    no LLM call at all) -- rejected: this is precisely what Milestone 13's own
+    objective (LLM-assisted narrative) and CLAUDE.md §5's explicit allowance both call
+    for; a template would satisfy "traceable" but not "natural-language."
+  - Persist a partial/best-effort `IncidentReport` row when the report agent's own LLM
+    call fails, using a fallback narrative -- rejected in favor of matching every other
+    real node's existing convention exactly: an in-memory-only fallback result
+    (`report_id=None`) with `final_report_error` set, no DB write on that path, same as
+    `triage_error`/`rca_error`/`verification_error`/`action_planning_error`'s
+    established outer-safety-net shape (`app.graph.nodes`).
+- **Rationale:** `app/agents/report.py`'s `ReportContent` (the LLM's only output) has
+  exactly one field, `narrative: str` -- no other field exists for the model to fill.
+  `build_structured_summary` (pure, deterministic, independently unit-tested) builds
+  the entire persisted `IncidentReport.structured_summary` (JSONB) directly from the
+  same already-validated `IncidentState` inputs the prompt is built from, and nothing
+  in it is ever read from `response.data`. This is ADR-024's "deterministic code over
+  LLM reasoning" pattern (applied there to RCA confidence) taken to its limit: even an
+  imperfect or oddly-phrased narrative can never corrupt the audited record, because
+  the record never reads anything back from the model at all. The terminal-
+  investigation-failure path (all branches failed) never calls the LLM either -- same
+  reasoning as `action_planner._escalate_without_calling_the_model`: there is no
+  finding, hypothesis, or verification for a model to reason about, so
+  `_terminal_failure_report` deterministically persists a real `IncidentReport`
+  explaining the failure instead. `IncidentReport` (narrative `Text`, `structured_summary`
+  `JSONB`, Milestone 2) already had everything needed -- no new columns, no new tables.
+  One new `AgentName.REPORT_GENERATION` enum value was added (migration `cdfd0ba5d16a`,
+  additive, same one-way-`ADD VALUE` precedent as `defa7817b599`/ACTION_PLANNING) so the
+  report agent can persist a real `AgentExecution`/`ToolCall` audit trail exactly like
+  every other real LLM-backed agent -- including on the terminal-failure path, which
+  now touches the database where the old stub never did (two pre-existing tests were
+  updated to use a real, committed `Incident` row for this reason).
+- **Consequences:** The graph's final node is now real; every one of the 12 nodes is.
+  `IncidentState.final_report` changed type from the placeholder `ReportStub` (`summary:
+  str`) to the real `IncidentReportResult` (`report_id`, `incident_id`, `narrative`,
+  `structured_summary`, `generated_at`) -- `report_id`/`generated_at` are `None` only on
+  the rare in-memory-only LLM-failure fallback, never on a real persisted row. Three
+  pre-existing tests needed their `.summary` attribute access updated to `.narrative`
+  (and, for the two agreement-path tests, their `agent_execution_ids` count updated
+  6->7->8 the same way Milestone 11 needed it 6->7) -- expected, not scope creep, given
+  the milestone's own explicit instruction to replace the stub. A real end-to-end Gemini
+  run (post investigation-agent-telemetry-fix) confirmed the full 12-node graph produces
+  a real, traceable `IncidentReport` row against real API responses, with complete
+  token-usage totals for the first time (see `docs/SESSION_LOG.md`).

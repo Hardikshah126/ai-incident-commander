@@ -12,6 +12,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from app.agents import action_planner as _action_planner
 from app.agents import finding as _finding
 from app.agents import rca as _rca
+from app.agents import report as _report
 from app.agents import triage as _triage
 from app.agents import verification as _verification
 from app.db import models as _db_models
@@ -32,7 +33,6 @@ _ALLOWED_STATE_TYPES = (
             "BranchStatus",
             "ApprovalStatus",
             "BranchResult",
-            "ReportStub",
             "IncidentState",
         )
     }
@@ -42,6 +42,7 @@ _ALLOWED_STATE_TYPES = (
     | {(_verification.__name__, name) for name in ("VerificationResult", "VerificationStatus")}
     | {(_action_planner.__name__, name) for name in ("RecommendedActionResult",)}
     | {(_approval_service.__name__, name) for name in ("ApprovalDecisionRequest",)}
+    | {(_report.__name__, name) for name in ("IncidentReportResult",)}
     # RiskLevel/ApprovalDecision are reused directly from app.db.models (no
     # domain-level duplicate needed -- unlike VerificationOutcome, they map
     # 1:1 with no lossy conversion, see docs/DECISIONS.md ADR-026/ADR-027)

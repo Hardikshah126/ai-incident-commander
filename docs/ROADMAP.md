@@ -23,6 +23,16 @@ Phase 2+.
 
 MVP = Phase 0 + Phase 1 milestones below.
 
+**MVP complete as of Milestone 13** (2026-08-18), with one honest gap against the
+definition above: "triggered via API" was never built — Milestone 15 (FastAPI REST +
+WebSocket surface) is still `NOT_STARTED`, so the graph is only reachable from Python
+code (`run_incident_workflow`) and the test suite, not from any HTTP route beyond
+`GET /health`. Everything else in the definition is real: real Gemini calls (proven via
+a real end-to-end run, mockable for tests via `MockProvider`), persisted evidence/
+findings/hypothesis/verification/recommended action/human approval/final report, all
+readable back from Postgres after a process restart (that's what "persisted" means
+here — never held only in memory).
+
 ---
 
 ## Phase 0 — Foundation
@@ -446,14 +456,64 @@ MVP = Phase 0 + Phase 1 milestones below.
   parameter) and by inspection.
 
 ### Milestone 13: Incident report generation
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE — **MVP complete.**
 - **Objective:** LLM-assisted natural-language report layered over already-persisted
   structured state; persisted as the final artifact.
 - **Dependencies:** Milestone 12.
 - **Acceptance criteria:** report answers all ten questions listed in the project brief
   (what/when/which service/evidence/hypotheses considered/why preferred/contradicting
   evidence/confidence/recommended action/why safe-or-risky) traceably from persisted
-  data — **MVP complete at this point.**
+  data.
+- **Verified 2026-08-18:** `app/agents/report.py` replaces the `final_report` stub —
+  every one of the 12 graph nodes is now real. The LLM is asked for exactly one field,
+  `narrative: str` (`ReportContent`) — nothing else about the persisted report is ever
+  taken from the model. `build_structured_summary` (pure, deterministic, independently
+  unit-tested) builds the entire persisted `IncidentReport.structured_summary` (JSONB)
+  straight from the same already-validated `IncidentState` the prompt is built from,
+  answering all ten project-brief questions traceably by id
+  (`test_structured_summary_is_built_independently_of_the_llm`: a wildly different
+  canned narrative is proven not to change the structured record at all). The
+  preferred hypothesis is marked deterministically from
+  `verification_result.hypothesis_id`, never inferred from prose
+  (`test_only_the_verified_hypothesis_is_marked_preferred`). The terminal-
+  investigation-failure path (`WorkflowStatus.FAILED`) calls no LLM at all and
+  deterministically persists a real report explaining the failure — same "nothing to
+  reason about" principle as the Action Planner's escalate path
+  (`test_terminal_failure_persists_a_deterministic_report_without_calling_the_model`);
+  two pre-existing graph-level failure-handling tests were updated to use a real,
+  committed Incident row for this reason (the old stub never touched the database on
+  that path). `IncidentReport` (`narrative`, `structured_summary` JSONB) already had
+  everything needed — no schema change beyond one new `AgentName.REPORT_GENERATION`
+  enum value (migration `cdfd0ba5d16a`, additive, same one-way precedent as
+  `defa7817b599`/ACTION_PLANNING), so the report agent can persist a real
+  `AgentExecution`/`ToolCall` audit trail like every other real agent — including on
+  the terminal-failure path, closing the door on the exact class of "LLM call made but
+  never persisted" gap found and fixed for the investigation agents earlier this
+  session (see the dated entry above this one). 14 new tests (11 agent-level in
+  `test_report_agent.py` + 3 graph-level in `test_graph_report_integration.py`, plus 2
+  pre-existing `agent_execution_ids`-count assertions updated 7->8 for the 12th real
+  node, plus 2 pre-existing tests' `.summary` attribute access corrected to `.narrative`
+  and one switched to a real Incident row) — full backend suite (Milestones 2–13):
+  **230 passed, 1 skipped, 0 failed**, run 3× for repeatability with zero residual DB
+  rows. Migration cycle verified clean from an empty database
+  (`alembic downgrade base` → `upgrade head`, all 4 migrations apply in order) and via
+  `downgrade -1` → `upgrade head` for the new migration specifically. One real,
+  metered Gemini 2.5 Flash end-to-end run against `NPlusOneScenario` (post
+  investigation-agent-telemetry-fix, by explicit user choice — see Known issues in
+  `docs/SESSION_LOG.md` for why the *first* real Gemini run's token totals are
+  documented as an undercount, not corrected) confirmed the full 12-node graph
+  produces a real, traceable `IncidentReport` row against real API responses:
+  `WorkflowStatus.COMPLETE`, 8/8 `AgentExecution`s `SUCCEEDED`, 16 `ToolCall`s (the
+  investigation agents' fix visibly working — 2 tool calls each, not 1), 32 `Evidence`
+  rows, 3 hypotheses, `VerificationStatus.CONFIRMED` at 1.0 confidence, `LOW`-risk
+  rollback recommendation, `APPROVED`, 84.17s end-to-end latency, **20,238 prompt /
+  3,013 completion / 30,800 total Gemini tokens — the first complete, correctly
+  instrumented token count this project has produced.** Verified directly against
+  Postgres via raw SQL (not just the ORM) that the persisted `incident_reports` row
+  and its full referenced chain (1 incident, 8 agent_executions, 16 tool_calls, 32
+  evidence, 3 hypotheses, 1 verification_result, 1 recommended_action, 1 approval, 1
+  incident_report) all exist and are consistent; the manual run's data was deleted
+  afterward and zero residual rows were reconfirmed.
 
 ---
 

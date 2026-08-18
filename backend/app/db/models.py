@@ -40,6 +40,7 @@ class AgentName(str, enum.Enum):
     ROOT_CAUSE_ANALYSIS = "ROOT_CAUSE_ANALYSIS"
     VERIFICATION = "VERIFICATION"
     ACTION_PLANNING = "ACTION_PLANNING"
+    REPORT_GENERATION = "REPORT_GENERATION"
 
 
 class ExecutionStatus(str, enum.Enum):

@@ -2616,3 +2616,193 @@ instrumentation fix (review diff, confirm no secrets/generated files staged,
 conventional commit message), and/or (b) begin **Milestone 13: Incident report
 generation** (`docs/ROADMAP.md`, Phase 1). Do not start Milestone 13, or any other
 milestone, unprompted.
+
+---
+
+## Session 15
+
+**Date:** 2026-08-18
+
+### Objective
+Begin and complete **Milestone 13: Final End-to-End MVP, Final Report, README, Demo,
+and Measured Metrics** — the last Phase 1 milestone. Explicit scope: replace the
+`final_report` stub with a real, persisted incident report; finalize `README.md`
+against the actual completed implementation; update docs; do not add frontend, auth,
+production infrastructure, or any Phase 2+ scope. The Session 14 instrumentation fix
+was committed (`a3bd1fd`) in the prior turn of this same session before this work began.
+
+### Completed
+**Final Report agent (`app/agents/report.py`, new):** the LLM is asked for exactly one
+field, `narrative: str` (`ReportContent`) — nothing else about the persisted report is
+ever taken from the model. `build_structured_summary` (pure, deterministic,
+independently unit-tested) builds the entire persisted `IncidentReport.structured_summary`
+(JSONB) directly from the same already-validated `IncidentState` inputs the prompt is
+built from, answering all ten project-brief questions (what/when/which service/
+evidence/hypotheses considered/why preferred/contradicting evidence/confidence/
+recommended action/why safe-or-risky) traceably by id — proven by a test that a wildly
+different canned narrative doesn't change the structured record at all. The preferred
+hypothesis is marked deterministically from `verification_result.hypothesis_id`, never
+inferred from prose. The terminal-investigation-failure path (`WorkflowStatus.FAILED`)
+calls no LLM at all — same "nothing to reason about" principle as the Action Planner's
+escalate path — and deterministically persists a real report explaining the failure
+instead, recording a `report.terminal_failure` tool call in place of an LLM call.
+`app.graph.nodes.make_final_report_node` replaces the `final_report_node` stub,
+following the exact same factory/outer-safety-net shape as every other real node; a
+report-generation failure sets `final_report_error` and returns an in-memory-only
+fallback (`report_id=None`) rather than crashing the graph or fabricating a row.
+`IncidentState.final_report` changed type from the placeholder `ReportStub` to the
+real `IncidentReportResult`. `IncidentReport` (`narrative`, `structured_summary`
+JSONB, Milestone 2) already had everything needed — the only schema change was one
+new `AgentName.REPORT_GENERATION` enum value (migration `cdfd0ba5d16a`, additive,
+same one-way `downgrade()` precedent as `defa7817b599`/ACTION_PLANNING), so the report
+agent can persist a real `AgentExecution`/`ToolCall` audit trail like every other real
+agent — including on the terminal-failure path, which now touches the database where
+the old stub never did (one pre-existing graph-level failure-handling test was
+switched to a real, committed `Incident` row for this reason, matching the same
+pattern the partial-failure tests already used). Two pre-existing tests' `.summary`
+attribute access was corrected to `.narrative`, and two pre-existing
+`agent_execution_ids`-count assertions were updated 7->8 for the 12th real node.
+`tests/conftest.py`'s `_CoherentMockProvider` gained a `ReportContent` branch for
+graph-level test realism. 14 new tests: 11 agent-level (`test_report_agent.py`) + 3
+graph-level (`test_graph_report_integration.py`).
+
+**Real Gemini end-to-end run (by explicit user choice, after confirming it wasn't
+strictly required by the acceptance criteria):** one real, metered Gemini 2.5 Flash
+run against `NPlusOneScenario`, post both the investigation-agent telemetry fix
+(Session 14) and Final Report becoming real. Result: `WorkflowStatus.COMPLETE`, 8/8
+`AgentExecution`s `SUCCEEDED`, 16 `ToolCall`s (the telemetry fix visibly working — 2
+tool calls per investigation agent, not 1), 32 `Evidence` rows, 3 hypotheses,
+`VerificationStatus.CONFIRMED` at 1.0 confidence, `LOW`-risk rollback recommendation,
+`APPROVED`, 84.17s end-to-end latency, **20,238 prompt / 3,013 completion / 30,800
+total Gemini tokens — the first complete, correctly-instrumented count this project
+has produced.** Verified directly against Postgres via raw SQL (not just the ORM)
+that the persisted `incident_reports` row and its full referenced chain (1 incident,
+8 agent_executions, 16 tool_calls, 32 evidence, 3 hypotheses, 1 verification_result, 1
+recommended_action, 1 approval, 1 incident_report) all exist and are consistent. The
+manual run's incident data was deleted afterward; zero residual rows reconfirmed. The
+earlier (Session 14) run's token totals remain documented as an undercount, not
+retroactively corrected or recomputed.
+
+**README.md finalized** against the actual completed implementation: removed every
+"stub"/"Milestones 0-11" framing; the Mermaid architecture diagram now shows all 12
+nodes as real (Approval reclassified green/deterministic, Report reclassified
+blue/LLM, no more grey/dashed "stub" styling); "How It Works" steps 9-10 rewritten to
+describe real behavior; the Agent Architecture table gained Human Approval and Final
+Report rows; Evidence & Safety Architecture gained the "narrative can't corrupt the
+structured record" guard; Persistence Model's `approvals`/`incident_reports` rows
+marked real, migration count corrected 2->4; Project Structure gained `report.py` and
+the `services/` directory; Getting Started's test-count and manual-run example
+corrected (`.summary` -> `.narrative`, includes a real approval decision); Testing
+section rewritten with the exact 231-test breakdown; Safety/Design Principles gained
+three new bullets (immutable approval decisions, narrative-can't-corrupt-record,
+never-auto-approved); Engineering Decisions gained ADR-027/ADR-028 summaries (count
+26->28); Limitations had the two now-resolved bullets (no real approval/report)
+removed and replaced with genuinely current ones (no DB-level approval uniqueness,
+stale tracked `GEMINI_MODEL` default, only one agent has an automated live-Gemini
+test); Roadmap had the two now-complete bullets removed; Resume-Relevant Metrics
+rewritten with the real measured Gemini run's numbers, explicitly distinguishing them
+from the earlier undercounted run.
+
+**Other docs:** `docs/DECISIONS.md` gained ADR-028. `docs/ARCHITECTURE.md`'s top
+status banner, §3 node list, `IncidentState` field description, `incident_reports`
+persistence description, and lifecycle steps 9/11 (plus step 9's stale "Action
+Planner is deterministic" claim, corrected in the same pass) were all updated; a new
+"Human Approval" and "Final Report Agent" subsection were added (mirroring the
+existing per-agent subsection format) since neither had one yet. `docs/DEVELOPMENT.md`'s
+top status banner was corrected (still said "Milestones 1-11" since Session 7); new
+"Human Approval"/"Final Report agent"/"Real Gemini end-to-end run" subsections added
+with exact reproduction commands and the measured result; three new Known Issues
+entries (stale `GEMINI_MODEL`, MVP-complete-but-no-HTTP-trigger, no frontend); the
+Session 14 "Resolved" entry's trailing sentence updated now that the second real
+Gemini run it anticipated has actually happened. `docs/ROADMAP.md`'s Milestone 13
+entry marked COMPLETE with a full dated verification note; the MVP definition section
+gained an honest note that "triggered via API" was never built.
+
+### Files changed
+- `backend/app/agents/report.py` (new)
+- `backend/app/db/models.py` (`AgentName` gained `REPORT_GENERATION`)
+- `backend/alembic/versions/cdfd0ba5d16a_add_report_generation_agent_name.py` (new)
+- `backend/app/graph/state.py` (`ReportStub` removed; `final_report:
+  IncidentReportResult`; `final_report_error` field added)
+- `backend/app/graph/nodes.py` (stub `final_report_node` removed;
+  `make_final_report_node` factory added)
+- `backend/app/graph/graph.py` (wires `make_final_report_node`)
+- `backend/app/graph/checkpoint.py` (allowlist updated for `IncidentReportResult`;
+  dead `ReportStub` entry removed)
+- `backend/app/agents/verification.py` (comment on `VerificationResult.summary`
+  updated to reference its real Milestone 13 usage)
+- `backend/tests/conftest.py` (`_CoherentMockProvider` extended for `ReportContent`)
+- `backend/tests/test_report_agent.py`, `test_graph_report_integration.py` (new)
+- `backend/tests/test_graph_execution.py`, `test_graph_triage_integration.py`
+  (`agent_execution_ids` count 7 -> 8; `.summary` -> `.narrative` +
+  `structured_summary` assertions)
+- `backend/tests/test_graph_failure_handling.py` (switched to `real_incident_id`;
+  `.summary` -> `.narrative`)
+- `README.md` (finalized — see Completed above; now tracked and ready to commit)
+- `docs/ARCHITECTURE.md`, `docs/DECISIONS.md` (ADR-028), `docs/DEVELOPMENT.md`,
+  `docs/ROADMAP.md` (Milestone 13 marked COMPLETE with dated verification note)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout,
+`POSTGRES_PORT=45432`, `LLM_PROVIDER=mock` for the suite):
+- New Milestone 13 files alone (`test_report_agent.py` +
+  `test_graph_report_integration.py`): 14 passed, 0 failed.
+- Full suite, run 3 times for repeatability: **230 passed, 1 skipped, 0 failed** each
+  time. Zero residual rows confirmed via direct SQL count across all 9
+  incident-scoped tables (including `incident_reports`) after each run, and again
+  after the manual real-Gemini run's data was deleted.
+- Migration cycle verified two ways: `downgrade -1` -> `upgrade head` for the new
+  migration specifically, and a full `downgrade base` -> `upgrade head` from an
+  empty database (all 4 migrations apply cleanly in order).
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-028: Final Report is LLM-backed for narrative prose only; the persisted
+structured record is built entirely by application code and never reads anything
+back from the model. One new `AgentName.REPORT_GENERATION` enum value, no other
+schema change. Full context, alternatives considered, and consequences in
+`docs/DECISIONS.md`.
+
+### Problems discovered
+- None new. This milestone's implementation went cleanly against the established
+  agent-module/factory-node/outer-safety-net conventions with no surprises; the two
+  genuine "problems" of this overall work session (the investigation-agent telemetry
+  gap, the stale `GEMINI_MODEL` default) were both discovered and handled in Session
+  14 / earlier this session, not newly introduced here.
+
+### Known issues
+- Carried over, unresolved by design: no DB-level uniqueness constraint on
+  `approvals.action_id` (ADR-027), the tracked `GEMINI_MODEL` default is stale
+  (`gemini-2.0-flash` 404s; `.env.example`/`app/config.py` not changed), no HTTP API
+  to trigger an investigation (Milestone 15), no functional frontend (Milestone 16),
+  Next.js `npm audit` items (Session 1), `finished_at`-before-`started_at` clock skew
+  (Session 7), `AgentName.ACTION_PLANNING`/`AgentName.REPORT_GENERATION`'s one-way
+  enum migrations (Sessions 12/15).
+- Only one agent (Triage) has an automated, repeatable live-Gemini regression test;
+  every other agent (including Report) has now been verified against real Gemini at
+  least once, but only via a manual, non-automated full-graph run, not a `pytest`
+  test that would catch a future regression automatically.
+
+### Current project state
+**MVP complete — Milestones 0-13 all COMPLETE per `docs/ROADMAP.md`.** Every one of
+the 12 graph nodes is real, verified against both the full mocked test suite (231
+tests) and one real, metered Gemini end-to-end run with complete, correctly
+instrumented metrics. `README.md` is finalized and ready to be tracked. This
+session's entire diff (Milestone 13 implementation + docs + README) is
+**uncommitted**, per explicit instruction to stop before committing. Prior commits:
+`2ae58bd556abeb137780f09878e76876850713f8` (Milestone 12 + README draft) and
+`a3bd1fd860a3c8626e2521a7df32d435fc86b1fe` (investigation-agent telemetry fix), both
+on `master`, 5 commits ahead of `origin/master` as of this session's start.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit this session's
+Milestone 13 work (review diff, confirm `README.md` is included, confirm no secrets/
+generated files staged, conventional commit message), and/or (b) decide on Phase 2
+scope (Milestone 14 additional scenarios, Milestone 15 API, Milestone 16 frontend,
+Milestone 17 RAG, Milestone 18 observability, or CI) as genuinely new, separately
+-scoped work — the MVP itself is done; anything from here is deliberately out of this
+milestone's scope per explicit instruction. Do not start any Phase 2 milestone
+unprompted.

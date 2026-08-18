@@ -69,10 +69,12 @@ def test_final_state_shape_on_the_agreement_path(
     assert result.approval_status is ApprovalStatus.PENDING
     assert result.approval_error is None
     assert result.final_report is not None
-    assert str(result.incident_id) in result.final_report.summary
+    assert result.final_report.report_id is not None
+    assert result.final_report.narrative
+    assert result.final_report.structured_summary["incident_id"] == str(result.incident_id)
     # 1 triage + 3 investigation branches + 1 rca + 1 verification + 1 action
-    # planning, no reinvestigation on this path
-    assert len(result.agent_execution_ids) == 7
+    # planning + 1 final report, no reinvestigation on this path
+    assert len(result.agent_execution_ids) == 8
 
 
 def test_run_incident_workflow_returns_a_typed_incident_state() -> None:

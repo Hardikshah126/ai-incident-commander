@@ -1421,3 +1421,248 @@ agent, which will need to synthesize the `Finding[]` this milestone's three
 investigation agents now produce into ranked `Hypothesis` rows, per
 `docs/ARCHITECTURE.md` section 3's RCA subsection and `docs/ROADMAP.md`'s Milestone 8
 scope. Do not start Milestone 8, or any other milestone, unprompted.
+
+---
+
+## Session 9
+
+**Date:** 2026-08-17
+
+### Objective
+Implement Milestone 8 (Root Cause Analysis / Hypothesis Generation Agent): replace
+only the `rca` stub with a real agent that reasons over the three investigation
+agents' already-persisted `Finding`/`Evidence` (never the SPE directly, never another
+agent) and produces multiple competing hypotheses, never a single bypassing
+conclusion. Graph topology, disagreement-gate logic, and every stub node from
+`disagreement_gate` onward unchanged. No Verification agent, no Action Planner
+changes, no RAG/pgvector, no Redis, no frontend.
+
+### Completed
+- No new third-party dependency — `app/agents/rca.py` uses only what Milestones 2-7
+  already installed.
+- `backend/app/agents/rca.py` (new):
+  - `InvestigationBranchOutcome` (NamedTuple): a minimal, agent-local description of
+    one investigation branch's result (branch, succeeded, finding_id, error) -- this
+    module never imports `app.graph`/`IncidentState`/`BranchResult` at all; the graph
+    adapter (`make_rca_node`) converts real `BranchResult`s into these.
+  - `build_evidence_package`/`FindingPackage`/`EvidenceItem`: the bounded, inspectable
+    evidence package -- for each branch, pulls only the `Evidence` rows that branch's
+    own persisted `Finding` already cited (Milestone 7's own citation validation via
+    `finding_evidence_links`), never a broader query. A failed branch (or a finding
+    record that can't be located) is rendered plainly as missing evidence, never
+    silently omitted.
+  - `RCAHypothesisContent`/`RCAResultContent` (what the LLM generates):
+    `RCAHypothesisContent` = description, confidence [0,1], supporting/contradicting
+    evidence-label refs, reasoning_summary, assumptions -- enough structure for a
+    later Verification agent to independently test one hypothesis. `RCAResultContent`
+    wraps `hypotheses: list[...] = Field(min_length=1)` plus `unresolved_questions`
+    and the model's own self-reported `overall_confidence`/`disagreement` (both
+    informational only -- see below). **No `root_cause` field anywhere.**
+  - `RCAHypothesis` (what `IncidentState.hypotheses` holds): `RCAHypothesisContent`'s
+    fields plus the persisted `hypothesis_id` and evidence citations resolved to real,
+    validated `Evidence.id`s.
+  - `run_rca_analysis`: creates the `AgentExecution` (`ROOT_CAUSE_ANALYSIS`), builds
+    the evidence package + prompt, calls `LLMProvider.generate_structured`, records
+    the call as a `ToolCall` (ADR-021 boundary, unchanged), then for each hypothesis:
+    validates its evidence citations against the package's own label→UUID map (a
+    hallucinated/invalid label is silently dropped -- ADR-022's mechanism reused
+    verbatim), resolves a supporting/contradicting-both-cited conflict in favor of
+    supporting, clamps confidence to `MAX_CONFIDENCE_WITHOUT_SUPPORTING_EVIDENCE`
+    (0.2) if zero valid supporting evidence exists (deterministic, outside the LLM --
+    ADR-024), persists one `Hypothesis` row (`incident_id` FK, existing schema) +
+    `HypothesisEvidenceLink` rows per citation, and finally derives the authoritative
+    `overall_confidence` as `max()` of the persisted (already-clamped) hypotheses'
+    confidences -- never the model's own self-reported value.
+- `backend/app/graph/nodes.py`: removed the stub `rca_node`; added
+  `_to_branch_outcome` (converts a `BranchResult | None` into an
+  `InvestigationBranchOutcome`) and **`make_rca_node(llm, session_factory)`** -- same
+  factory pattern as `make_triage_node`/`make_investigation_node`, same
+  commit-then-rollback-fallback broad-except safety net. On failure: sets
+  `rca_error` and an explicit `overall_confidence=0.0` (reliably fails
+  `disagreement_gate`'s threshold, routing a failed RCA pass exactly like a
+  genuinely low-confidence one) rather than leaving stale state in place or crashing.
+  `force_low_confidence_until_iteration` (ADR-020) still works, but -- unlike
+  `force_branch_failures`, which skips the real call entirely -- RCA always actually
+  runs for real; only the *routing* confidence is overridden afterward, so real
+  hypothesis-generation/evidence-linking is exercised on every graph-level test run,
+  not bypassed by the test control. Also fixed `verification_node`'s
+  `leading.summary` reference (the old `HypothesisStub` field name) to
+  `leading.description` (the real `RCAHypothesis`'s field) -- the one other place in
+  the stub graph that touched the old stub's shape.
+- `backend/app/graph/state.py`: removed `HypothesisStub` entirely; `hypotheses:
+  list[RCAHypothesis]` (imported from `app.agents.rca`); added `rca_error: str | None
+  = None`, mirroring `triage_error`'s existing pattern/rationale exactly (kept
+  separate from `errors`, which `evidence_aggregation_node` fully owns/overwrites
+  every pass, so an RCA failure is never silently clobbered mid-loop).
+- `backend/app/graph/graph.py`: imports `make_rca_node` instead of the removed stub
+  `rca_node`; wires `graph.add_node("rca", make_rca_node(resolved_llm,
+  session_factory))`.
+- `backend/app/graph/checkpoint.py`: allowlist updated -- `HypothesisStub` entry
+  removed, `RCAHypothesis` (`app.agents.rca`) added.
+- **The one real design problem this session had to solve:** the existing
+  `_CoherentMockProvider` test fixture (Milestone 7) always set investigation
+  findings' `evidence_refs=[]` (no citations), which -- once RCA became real --
+  meant *every* coherent-provider-driven graph test's RCA evidence package would be
+  completely empty, so the new "no valid supporting evidence -> confidence clamped to
+  0.2" rule (a genuine, desired safety property) would fire on literally every
+  coherent-provider RCA hypothesis, silently breaking every graph test that relies on
+  `finding_confidence=0.9` reaching the ≥0.7 disagreement-gate threshold. Fixed in two
+  parts: (1) changed the coherent `FindingContent` to cite `evidence_refs=["E1"]` --
+  safe because the Metrics agent (Milestone 7) always creates an `E1..E5` evidence row
+  per metric name *regardless of whether the configured service matches real SPE
+  data* (a "no data points found" row is still real and citable), so `E1` reliably
+  exists for at least the metrics branch across every test scenario; (2) since RCA's
+  own evidence-package labels ("RE1", "RE2", ...) are assigned dynamically and shift
+  depending on how much real evidence the logs/deployment branches happened to
+  retrieve (so a single hard-coded guess isn't reliable), the coherent RCA branch
+  instead reads whichever `[RE_n]` labels actually appear in its own prompt (via
+  `re.findall`) and cites the first one -- exactly like a careful real model would,
+  rather than duplicating the label-assignment logic. This is a test-fixture-only
+  change; no production behavior changed.
+- Wrote 18 new tests: `test_rca_agent.py` (16, agent-level, real Postgres, real
+  persisted Findings/Evidence set up via the real Milestone 7
+  `run_logs_investigation`, `MockProvider` for the LLM boundary only) -- structured
+  output schema validation (confidence bounds, `min_length=1`, no `root_cause` field
+  anywhere), multiple competing hypotheses all persisted, valid citation
+  linking/persistence, **hallucinated-reference rejection**
+  (`test_hallucinated_evidence_reference_is_dropped_not_persisted`), the same clamp
+  for a hypothesis with no refs at all, `AgentExecution`/`ToolCall` persistence,
+  evidence-package boundedness (a second real finding deliberately left out of
+  `branch_outcomes` never leaks in), missing-evidence handling for a failed branch,
+  contradicting-citation linking + the both-supporting-and-contradicting tie-break,
+  high-confidence-with-real-evidence preservation, the deterministic
+  `overall_confidence` derivation ignoring an inconsistent model-reported value, and
+  provider-failure/malformed-response handling; `test_graph_rca_integration.py` (2,
+  graph-level) -- hypotheses traceable end-to-end to persisted `Hypothesis`/
+  `HypothesisEvidenceLink` rows via direct repository queries, and RCA failure (forced
+  via a locally-wrapped provider that raises only on the `RCAResultContent` call)
+  degrading the graph gracefully to a bounded, `COMPLETE`, `unresolved=True` outcome
+  rather than crashing.
+- Adapted 4 pre-existing graph-level tests that depended on `rca_node`'s removed stub
+  behavior: `test_graph_execution.py`/`test_graph_triage_integration.py`'s
+  `agent_execution_ids` count assertions (4 -> 5, since RCA now persists its own
+  execution); `test_graph_disagreement_loop.py`'s
+  `test_disagreement_path_routes_back_to_investigation_and_resolves` had two
+  assertions removed (`hypotheses[0].confidence < 0.7` / `hypotheses[1].confidence >=
+  0.7`) that tested a stub-era implementation detail no longer true or meaningful now
+  that a real hypothesis's own reported confidence and the graph's separately-derived
+  *routing* confidence are deliberately independent values (documented inline and in
+  ADR-024) -- the loop-routing behavior itself (`investigation_iteration == 1`,
+  `disagreement is False`, `verification_result.confirmed is True`) is still fully
+  asserted and unchanged.
+- Manually ran the graph end to end against the real N+1 scenario with plain
+  `MockProvider` auto-fill (not the coherent fixture) and inspected the result: 2
+  hypotheses per RCA pass (auto-fill always fills a `list[T]` field with exactly 2
+  items), 3 passes before the bound stopped the loop (6 `Hypothesis` rows total),
+  every one correctly clamped to confidence ≤ 0.2 since auto-fill's random evidence
+  labels never validly cite anything real -- confirming the anti-hallucination clamp
+  end-to-end in a genuinely uncoordinated run, not just in a unit test. Deleted the
+  manually-created incident row afterward.
+- Ran the full backend suite 3 times in a row to confirm repeatability: **143
+  passed, 1 skipped (Gemini, no key), 0 failed**, each time. Verified zero residual
+  rows across all application tables afterward via direct SQL count each time.
+- Did **not** add a live-Gemini integration test for RCA -- same precedent as
+  Milestone 7's investigation agents: RCA uses the exact same
+  `LLMProvider.generate_structured` code path triage's existing
+  `@pytest.mark.integration` test already exercises live, so a redundant per-agent
+  Gemini test wasn't added.
+
+### Files changed
+- `backend/app/agents/rca.py` (new)
+- `backend/app/agents/__init__.py` (exports `EvidenceItem`, `FindingPackage`,
+  `InvestigationBranchOutcome`, `RCAHypothesis`, `RCAHypothesisContent`,
+  `RCAOutcome`, `RCAResultContent`, `build_evidence_package`, `build_rca_prompt`,
+  `run_rca_analysis`)
+- `backend/app/graph/state.py` (`HypothesisStub` removed; `hypotheses:
+  list[RCAHypothesis]`; `rca_error` field added)
+- `backend/app/graph/nodes.py` (stub `rca_node` removed; `_to_branch_outcome` +
+  `make_rca_node` factory added; `verification_node`'s `.summary` -> `.description`
+  fix)
+- `backend/app/graph/graph.py` (wires `make_rca_node` for the `rca` node)
+- `backend/app/graph/checkpoint.py` (allowlist updated for `RCAHypothesis`, dead
+  `HypothesisStub` entry removed)
+- `backend/tests/conftest.py` (`_CoherentMockProvider` extended for
+  `RCAResultContent`; `FindingContent.evidence_refs` default changed `[]` -> `["E1"]`
+  -- see Completed above for full rationale)
+- `backend/tests/test_rca_agent.py`, `test_graph_rca_integration.py` (new)
+- `backend/tests/test_graph_execution.py`, `test_graph_triage_integration.py`
+  (`agent_execution_ids` count 4 -> 5)
+- `backend/tests/test_graph_disagreement_loop.py` (docstring updated; 2 stub-era
+  assertions removed from one test, see Completed above)
+- `docs/ARCHITECTURE.md` (§3 implementation section, new Root Cause Analysis Agent
+  subsection, §4 table row, top status line)
+- `docs/DECISIONS.md` (ADR-024 appended)
+- `docs/ROADMAP.md` (Milestone 8 marked COMPLETE with dated verification note)
+- `docs/DEVELOPMENT.md` (LangGraph section: Milestone-8 note, expanded test file
+  list, manual-run example prints hypotheses; new "Root Cause Analysis agent"
+  subsection; 2 new Known issues entries)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout):
+- New Milestone 8 files alone (`test_rca_agent.py` + `test_graph_rca_integration.py`):
+  18 passed, 0 failed.
+- Full suite, run 3 times for repeatability: **143 passed, 1 skipped, 0 failed** each
+  time. Zero residual rows confirmed via direct SQL after each run.
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-024: RCA's authoritative `overall_confidence` is derived deterministically in app
+code (`max()` of the persisted, already-validated hypotheses' own confidences) rather
+than trusted from the model's separately self-reported `RCAResultContent.overall_confidence`
+field; a hypothesis with zero validated supporting evidence has its confidence
+clamped to a fixed 0.2 ceiling regardless of what the model claimed -- a narrow,
+explainable rule, deliberately not a broader confidence-modeling system. Full context,
+alternatives considered, and consequences in `docs/DECISIONS.md`.
+
+### Problems discovered
+- The coherent-mock-provider/empty-evidence interaction described above (real design
+  problem, root-caused by reasoning through *why* every coherent-provider graph test
+  would suddenly see clamped RCA confidence, not by patching the clamp itself away --
+  fixed via the two-part fix in Completed above).
+- 4 pre-existing graph-level tests depended on `rca_node`'s removed stub shape --
+  expected and necessary given the milestone explicitly required replacing that stub
+  with a real agent; adapted rather than routed around, and two of the removed
+  assertions were retired outright (not just edited) because they tested a stub-only
+  coupling (forced routing confidence == the hypothesis's own confidence) that
+  deliberately no longer holds by design (ADR-024) -- documented inline and in the
+  ADR so it doesn't read as an oversight in review.
+
+### Known issues
+- Live Gemini smoke test not run for the RCA agent -- no `GEMINI_API_KEY` in this
+  environment; same documented limitation as Milestones 4/6/7, and the code path is
+  proven via triage's existing Gemini integration test.
+- `TriageResult.investigation_plan` still doesn't gate which investigation branches
+  run (unchanged, still explicitly out of scope). `RCAResultContent.disagreement`
+  (the model's own self-assessment) is generated and audit-trailed but never read by
+  `disagreement_gate_node`, which remains entirely deterministic and unchanged since
+  Milestone 5/7 -- intentional, not a gap (ADR-024).
+- Carried over, untouched: native-Windows-Postgres port-5432 workaround (Session 2),
+  Next.js `npm audit` items (Session 1), the `finished_at`-before-`started_at`
+  clock-skew cosmetic issue (Session 7).
+
+### Current project state
+Milestones 0-8 complete per `docs/ROADMAP.md`. Repo has five commits (`23ee188`
+Milestones 0-2, `b4bb43c` Milestone 3, `cc4a2ac` Milestone 4, `b338b9c` Milestone 5,
+`90f2cac` Milestone 6, `397c7b6` Milestone 7, as of this session's start). This
+session's Milestone 8 work is **uncommitted**, per no explicit instruction to commit
+yet. Triage, Logs/Metrics/Deployment Investigation, and RCA are now all real agents (5
+of 12 graph nodes); Verification, Action-Planning, Human-Approval, and Final-Report
+are still Milestone 5 stubs. No RAG, no frontend functionality. The backend still
+only exposes `GET /health` over HTTP -- the graph (including all 5 real agents) is
+only reachable from Python code/tests, not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone 8
+work (review diff, confirm no secrets/generated files staged, conventional commit
+message), and/or (b) begin **Milestone 9: Disagreement/confidence gate + bounded
+re-investigation loop** (`docs/ROADMAP.md`, Phase 1) -- per the roadmap this is
+"deterministic logic (not an LLM) that decides proceed-vs-loop-back," which is
+already substantially implemented as `disagreement_gate_node`/`route_after_disagreement_gate`
+(unit-testable in isolation, provably bounded) since Milestone 5 and left deliberately
+untouched by both Milestone 7 and this milestone -- the next session should start by
+re-reading that existing implementation against Milestone 9's actual acceptance
+criteria before assuming there is new code to write, rather than duplicating what
+already exists. Do not start Milestone 9, or any other milestone, unprompted.

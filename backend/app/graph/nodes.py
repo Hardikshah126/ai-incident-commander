@@ -1,13 +1,13 @@
 """Nodes for the incident investigation graph.
 
-`triage` (Milestone 6) and the three investigation branches -- `logs`,
-`metrics`, `deployment` (Milestone 7) -- are real, LLM-backed nodes; see
-app.agents.triage / app.agents.logs_investigation /
-app.agents.metrics_investigation / app.agents.deployment_investigation.
-Every node from `evidence_aggregation` onward remains a deterministic
-stub: no LLM calls, no database access, a pure function of
+`triage` (Milestone 6), the three investigation branches -- `logs`,
+`metrics`, `deployment` (Milestone 7) -- and `rca` (Milestone 8) are real,
+LLM-backed nodes; see app.agents.triage / app.agents.logs_investigation /
+app.agents.metrics_investigation / app.agents.deployment_investigation /
+app.agents.rca. Every node from `disagreement_gate` onward remains a
+deterministic stub: no LLM calls, no database access, a pure function of
 `IncidentState` that returns a predictable partial update. Real agent
-reasoning (Milestone 8+) will replace these bodies one at a time without
+reasoning (Milestone 9+) will replace these bodies one at a time without
 changing the graph shape or state contract.
 """
 
@@ -20,6 +20,7 @@ from app.agents.deployment_investigation import run_deployment_investigation
 from app.agents.finding import Finding, InvestigationOutcome
 from app.agents.logs_investigation import run_logs_investigation
 from app.agents.metrics_investigation import run_metrics_investigation
+from app.agents.rca import InvestigationBranchOutcome, run_rca_analysis
 from app.agents.triage import run_triage
 from app.graph.state import (
     ActionStub,
@@ -27,7 +28,6 @@ from app.graph.state import (
     BranchName,
     BranchResult,
     BranchStatus,
-    HypothesisStub,
     IncidentState,
     ReportStub,
     VerificationResultStub,
@@ -37,11 +37,13 @@ from app.llm.base import LLMProvider
 from app.repositories.agent_execution_repository import AgentExecutionRepository
 from app.repositories.evidence_repository import EvidenceRepository
 from app.repositories.finding_repository import FindingRepository
+from app.repositories.hypothesis_repository import HypothesisRepository
 from app.spe.base import ScenarioEnvironment
 
 # Tunable constants for the deterministic stub decisions below. Real
-# thresholds (if any survive into real RCA logic) belong to Milestone 8+;
-# these exist only to make the skeleton's control flow exercisable.
+# thresholds (if any survive into later real agent logic) belong to
+# Milestone 9+; these exist only to make the skeleton's control flow
+# exercisable.
 CONFIDENCE_THRESHOLD = 0.7
 MIN_FINDINGS_FOR_AGREEMENT = 3
 STUB_LOW_CONFIDENCE = 0.4
@@ -211,20 +213,81 @@ def route_after_aggregation(state: IncidentState) -> str:
     return "terminal_failure" if state.status is WorkflowStatus.FAILED else "rca"
 
 
-def rca_node(state: IncidentState) -> dict:
-    force_low = state.investigation_iteration < state.force_low_confidence_until_iteration
-    if force_low:
-        confidence = STUB_LOW_CONFIDENCE
-    else:
-        confidence = sum(f.confidence for f in state.findings) / len(state.findings)
-
-    hypothesis = HypothesisStub(
-        summary=f"stub hypothesis from {len(state.findings)} finding(s)", confidence=confidence
+def _to_branch_outcome(result: BranchResult | None, branch: BranchName) -> InvestigationBranchOutcome:
+    if result is None:
+        return InvestigationBranchOutcome(branch=branch, succeeded=False, finding_id=None, error="branch did not run")
+    return InvestigationBranchOutcome(
+        branch=branch,
+        succeeded=result.status is BranchStatus.SUCCEEDED,
+        finding_id=result.finding_id,
+        error=result.error,
     )
-    return {
-        "hypotheses": [*state.hypotheses, hypothesis],
-        "overall_confidence": confidence,
-    }
+
+
+def make_rca_node(llm: LLMProvider, session_factory: Callable[[], Session]) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function -- same reasoning as `make_triage_node`
+    / `make_investigation_node`: the real RCA node needs an `LLMProvider`
+    and a DB session, neither of which belongs in `IncidentState` or a
+    LangGraph node's fixed `(state) -> dict` signature.
+
+    `force_low_confidence_until_iteration` (IncidentState, test-only
+    control, ADR-020) is still honored here -- but unlike
+    `force_branch_failures` (which skips the real investigation call
+    entirely), RCA always actually runs for real; the override only
+    replaces the *routing* confidence afterward, so tests can still
+    deterministically drive the disagreement gate without the real
+    hypotheses/evidence-linking behavior going untested on every run.
+    """
+
+    def rca_node(state: IncidentState) -> dict:
+        branch_outcomes = [
+            _to_branch_outcome(state.logs_result, "logs"),
+            _to_branch_outcome(state.metrics_result, "metrics"),
+            _to_branch_outcome(state.deployment_result, "deployment"),
+        ]
+
+        with session_factory() as session:
+            agent_executions = AgentExecutionRepository(session)
+            findings_repo = FindingRepository(session)
+            evidence_repo = EvidenceRepository(session)
+            hypotheses_repo = HypothesisRepository(session)
+            try:
+                outcome = run_rca_analysis(
+                    incident_id=state.incident_id,
+                    triage_result=state.incident_context,
+                    branch_outcomes=branch_outcomes,
+                    llm=llm,
+                    agent_executions=agent_executions,
+                    findings=findings_repo,
+                    evidence=evidence_repo,
+                    hypotheses=hypotheses_repo,
+                )
+            except Exception as exc:
+                # Broad on purpose -- same documented outer safety net as
+                # make_triage_node / make_investigation_node: an RCA
+                # failure (LLM, malformed response, or persistence) must
+                # not crash the graph. A low, explicit confidence (rather
+                # than leaving the prior pass's stale value in place)
+                # keeps the disagreement gate's behavior predictable: a
+                # failed RCA pass never looks more confident than it is.
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                return {"rca_error": f"rca: {exc}", "overall_confidence": 0.0}
+            session.commit()
+
+        force_low = state.investigation_iteration < state.force_low_confidence_until_iteration
+        confidence = STUB_LOW_CONFIDENCE if force_low else outcome.overall_confidence
+
+        return {
+            "hypotheses": [*state.hypotheses, *outcome.hypotheses],
+            "overall_confidence": confidence,
+            "rca_error": None,
+            "agent_execution_ids": [outcome.execution_id],
+        }
+
+    return rca_node
 
 
 def disagreement_gate_node(state: IncidentState) -> dict:
@@ -276,7 +339,7 @@ def verification_node(state: IncidentState) -> dict:
         leading = state.hypotheses[-1] if state.hypotheses else None
         result = VerificationResultStub(
             confirmed=True,
-            summary=f"stub verification confirmed: {leading.summary if leading else 'no hypothesis'}",
+            summary=f"stub verification confirmed: {leading.description if leading else 'no hypothesis'}",
         )
     return {"status": WorkflowStatus.PLANNING_ACTION, "verification_result": result}
 

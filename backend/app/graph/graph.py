@@ -3,10 +3,10 @@
 Kept separate from the API layer -- this module only orchestrates the
 node functions in app/graph/nodes.py. `build_graph` is the one place that
 wires real infrastructure (an `LLMProvider`, a `ScenarioEnvironment`, a DB
-session factory) into the `triage` and investigation nodes; every node
-from `evidence_aggregation` onward stays a pure stub with no
+session factory) into the `triage`, investigation, and `rca` nodes; every
+node from `disagreement_gate` onward stays a pure stub with no
 infrastructure dependency at all. See docs/DECISIONS.md ADR-020, ADR-021,
-ADR-022.
+ADR-022, ADR-024.
 """
 
 from collections.abc import Callable
@@ -24,9 +24,9 @@ from app.graph.nodes import (
     final_report_node,
     human_approval_node,
     make_investigation_node,
+    make_rca_node,
     make_triage_node,
     prepare_reinvestigation_node,
-    rca_node,
     route_after_aggregation,
     route_after_disagreement_gate,
     verification_node,
@@ -78,7 +78,7 @@ def build_graph(
         ),
     )
     graph.add_node("evidence_aggregation", evidence_aggregation_node)
-    graph.add_node("rca", rca_node)
+    graph.add_node("rca", make_rca_node(resolved_llm, session_factory))
     graph.add_node("disagreement_gate", disagreement_gate_node)
     graph.add_node("prepare_reinvestigation", prepare_reinvestigation_node)
     graph.add_node("verification", verification_node)

@@ -1,15 +1,17 @@
 """Agreement path, disagreement path, and the bounded reinvestigation loop.
 
 `force_low_confidence_until_iteration` is a test-only control on
-IncidentState (app/graph/state.py) -- it forces `rca_node`'s stub
-confidence output directly, so it reliably drives the disagreement gate
-regardless of what confidence value the real investigation agents'
-findings carry. All three investigation branches are real agents as of
-Milestone 7, so every test here needs a real, committed Incident row
-(`real_incident_id`) and a coherent provider (`coherent_provider`) so the
-3 branches reliably succeed (real branches persist an AgentExecution per
-call, which needs a real Incident to satisfy the FK) -- see
-tests/conftest.py.
+IncidentState (app/graph/state.py) -- the real `rca` node (Milestone 8)
+still always runs for real (real hypotheses, real persistence), but
+`app.graph.nodes.make_rca_node` overrides the *routing* confidence
+afterward when this control is active, so the disagreement gate can be
+driven deterministically regardless of what confidence value the real
+RCA agent's hypotheses carry. All three investigation branches (Milestone
+7) and RCA (Milestone 8) are real agents, so every test here needs a
+real, committed Incident row (`real_incident_id`) and a coherent provider
+(`coherent_provider`) so they reliably succeed (real agents persist an
+AgentExecution per call, which needs a real Incident to satisfy the FK)
+-- see tests/conftest.py.
 """
 
 import uuid
@@ -41,9 +43,12 @@ def test_disagreement_path_routes_back_to_investigation_and_resolves(
     real_incident_id: uuid.UUID, coherent_provider: Callable[..., MockProvider]
 ) -> None:
     # low confidence for iteration 0 only -> exactly one loop-back, then
-    # resolves on iteration 1 (force_low overrides RCA's computed
-    # confidence on iteration 0; iteration 1 uses the real, coherent
-    # finding confidence, which is set safely above the 0.7 threshold)
+    # resolves on iteration 1 (force_low overrides the *routing* confidence
+    # make_rca_node derives on iteration 0 only -- RCA itself always runs
+    # for real on every pass, so its own hypotheses' own reported
+    # confidence (0.9, from the coherent provider) is independent of the
+    # forced-low routing override; see make_rca_node's docstring and
+    # docs/DECISIONS.md ADR-024).
     result = run_incident_workflow(
         _new_state(real_incident_id, force_low_confidence_until_iteration=1),
         llm_provider=coherent_provider(finding_confidence=0.9),
@@ -51,8 +56,6 @@ def test_disagreement_path_routes_back_to_investigation_and_resolves(
 
     assert result.investigation_iteration == 1
     assert len(result.hypotheses) == 2  # one RCA pass per investigation pass
-    assert result.hypotheses[0].confidence < 0.7  # the disagreeing pass
-    assert result.hypotheses[1].confidence >= 0.7  # the resolving pass
     assert result.disagreement is False  # resolved by the time verification runs
     assert result.verification_result.confirmed is True
     assert result.verification_result.unresolved is False

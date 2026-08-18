@@ -1,18 +1,20 @@
 """LangGraph state schema for the incident investigation workflow.
 
 This is workflow-execution state, not a copy of the persistence schema
-(backend/app/db/models.py). `incident_context` (Milestone 6, `TriageResult`)
-and `findings`/`*_result.finding` (Milestone 7, `Finding`) now hold real
-agent output, each backed by real persisted rows (`AgentExecution`,
-`ToolCall`, `Evidence`, `Finding` -- backend/app/db/models.py) referenced
-by id (`agent_execution_ids`, `BranchResult.finding_id`,
-`BranchResult.evidence_ids`). Hypothesis/VerificationResult/Action/Report
-below are still *Stub stand-ins because RCA/Verification/Action-Planning/
-Human-Approval/Final-Report don't have real agents yet (Milestone 8+ will
-replace them one at a time the same way) -- see docs/DECISIONS.md ADR-020.
-Stub field names are deliberately different from the DB columns they'll
-eventually be replaced by (`summary` not `finding_text`, ...) so this is
-never mistaken for the real schema.
+(backend/app/db/models.py). `incident_context` (Milestone 6, `TriageResult`),
+`findings`/`*_result.finding` (Milestone 7, `Finding`), and `hypotheses`
+(Milestone 8, `RCAHypothesis`) now hold real agent output, each backed by
+real persisted rows (`AgentExecution`, `ToolCall`, `Evidence`, `Finding`,
+`Hypothesis`, `HypothesisEvidenceLink` -- backend/app/db/models.py)
+referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
+`BranchResult.evidence_ids`, `RCAHypothesis.hypothesis_id`,
+`RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`).
+VerificationResult/Action/Report below are still *Stub stand-ins because
+Verification/Action-Planning/Human-Approval/Final-Report don't have real
+agents yet (Milestone 9+ will replace them one at a time the same way) --
+see docs/DECISIONS.md ADR-020. Stub field names are deliberately different
+from the DB columns they'll eventually be replaced by (`summary` not
+`finding_text`, ...) so this is never mistaken for the real schema.
 """
 
 import enum
@@ -23,6 +25,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.finding import Finding
+from app.agents.rca import RCAHypothesis
 from app.agents.triage import TriageResult
 
 
@@ -61,11 +64,6 @@ class BranchResult(BaseModel):
     error: str | None = None
 
 
-class HypothesisStub(BaseModel):
-    summary: str
-    confidence: float
-
-
 class VerificationResultStub(BaseModel):
     confirmed: bool
     unresolved: bool = False
@@ -99,6 +97,13 @@ class IncidentState(BaseModel):
     # evidence_aggregation_node, overwritten each pass) so a triage
     # failure is never clobbered by a later aggregation update.
     triage_error: str | None = None
+    # Set when the RCA Agent itself failed (LLM/persistence failure) so
+    # the workflow can complete without silently looking like RCA
+    # succeeded -- same reasoning and pattern as `triage_error`. Distinct
+    # from `errors` (owned entirely by evidence_aggregation_node) for the
+    # same reason: an RCA failure must never be clobbered by a later
+    # aggregation pass in the reinvestigation loop.
+    rca_error: str | None = None
 
     # --- workflow status ---
     status: WorkflowStatus = WorkflowStatus.TRIAGE
@@ -125,7 +130,7 @@ class IncidentState(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
     # --- hypotheses / confidence / disagreement ---
-    hypotheses: list[HypothesisStub] = Field(default_factory=list)
+    hypotheses: list[RCAHypothesis] = Field(default_factory=list)
     overall_confidence: float | None = None
     disagreement: bool = False
     disagreement_reason: str | None = None

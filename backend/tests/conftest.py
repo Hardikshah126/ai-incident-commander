@@ -1,3 +1,4 @@
+import re
 import uuid
 from collections.abc import Callable, Generator
 
@@ -7,6 +8,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.agents.finding import FindingContent
+from app.agents.rca import RCAHypothesisContent, RCAResultContent
 from app.agents.triage import Severity, TriageResult
 from app.config import get_settings
 from app.db.models import Incident
@@ -68,7 +70,8 @@ class _CoherentMockProvider(MockProvider):
     """A MockProvider that returns internally-consistent, realistic
     responses for whatever schema a real graph run asks for
     (`TriageResult` for triage, `FindingContent` for each investigation
-    agent) instead of relying on generic auto-fill.
+    agent, `RCAResultContent` for RCA) instead of relying on generic
+    auto-fill.
 
     Auto-fill (the base `MockProvider`'s default) produces random-but-valid
     values with no guarantee of a matching service name or of confidence
@@ -79,6 +82,18 @@ class _CoherentMockProvider(MockProvider):
     set by the test still takes precedence over this default, so tests can
     still target one specific call (e.g. force one branch's LLM call to
     fail) while every other call in the same run stays coherent.
+
+    `FindingContent.evidence_refs` cites "E1": the Metrics agent always
+    creates an `E1..E5` evidence row per metric name regardless of whether
+    the configured `service` matches the SPE's real data (Milestone 7 --
+    "no data points found" is still a real, citable Evidence row), so "E1"
+    reliably exists for at least the metrics branch across every test
+    scenario. This, in turn, is what lets the RCA branch below always find
+    at least one real, citable evidence label in its own prompt -- rather
+    than hard-coding a guessed "RE_n" label (which shifts depending on how
+    much real evidence the logs/deployment branches happened to retrieve),
+    it reads whichever "[RE_n]" labels actually appear in its own prompt
+    and cites the first one, exactly like a careful real model would.
     """
 
     def __init__(
@@ -104,8 +119,25 @@ class _CoherentMockProvider(MockProvider):
                 self.next_data = FindingContent(
                     summary="coherent test-fixture finding summary",
                     confidence=self._finding_confidence,
-                    evidence_refs=[],
+                    evidence_refs=["E1"],
                     reasoning_summary="coherent test-fixture reasoning",
+                )
+            elif schema is RCAResultContent:
+                cited = re.findall(r"\[(RE\d+)\]", prompt)[:1]
+                self.next_data = RCAResultContent(
+                    hypotheses=[
+                        RCAHypothesisContent(
+                            description="coherent test-fixture hypothesis",
+                            confidence=self._finding_confidence,
+                            supporting_evidence_refs=cited,
+                            contradicting_evidence_refs=[],
+                            reasoning_summary="coherent test-fixture rca reasoning",
+                            assumptions=[],
+                        )
+                    ],
+                    unresolved_questions=[],
+                    overall_confidence=self._finding_confidence,
+                    disagreement=False,
                 )
         return super().generate_structured(prompt, schema, system_prompt=system_prompt)
 

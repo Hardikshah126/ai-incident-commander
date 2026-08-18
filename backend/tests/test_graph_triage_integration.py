@@ -49,8 +49,8 @@ def test_graph_state_includes_the_real_triage_agent_execution_id(
 
     result = run_incident_workflow(state, llm_provider=coherent_provider(finding_confidence=0.9))
 
-    # 1 real triage execution + 3 real investigation-branch executions
-    assert len(result.agent_execution_ids) == 4
+    # 1 real triage execution + 3 real investigation-branch executions + 1 real rca execution
+    assert len(result.agent_execution_ids) == 5
 
 
 def test_triage_failure_does_not_corrupt_the_rest_of_the_graph(

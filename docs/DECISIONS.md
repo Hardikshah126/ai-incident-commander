@@ -436,3 +436,44 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   "incident A is about scenario X, incident B is about scenario Y" in a single running
   system. If/when Milestone 14 (remaining scenarios) needs that, mapping an incident to
   its scenario is a new decision, not an incremental extension of this one.
+
+## ADR-024: RCA's authoritative confidence is derived deterministically in app code, never trusted from the LLM directly
+- **Date:** 2026-08-17 (Milestone 8)
+- **Context:** `RCAResultContent` (the LLM's structured output, `app/agents/rca.py`)
+  includes both per-hypothesis `confidence` values and its own separate, self-reported
+  `overall_confidence` field. CLAUDE.md §5 requires "deterministic code over LLM
+  reasoning" wherever application code can validate or compute something reliably
+  itself, and this milestone's task explicitly said not to "blindly trust the LLM's
+  confidence" and to perform any deterministic validation "outside the LLM" -- without
+  building an elaborate mathematical confidence model.
+- **Alternatives considered:**
+  - Trust `RCAResultContent.overall_confidence` directly as `IncidentState.overall_confidence`
+    (what feeds `disagreement_gate_node`'s threshold check) -- rejected: nothing stops
+    this self-reported number from being inconsistent with the hypotheses it
+    accompanies (e.g. a model could report `overall_confidence=0.9` while every
+    individual hypothesis it returned is 0.1), and there is no way for application
+    code to detect or correct that if the raw value is trusted outright.
+  - Build a weighted/statistical aggregate confidence model (e.g. combining hypothesis
+    confidences, evidence counts, and source diversity into one score) -- rejected:
+    explicitly out of scope for this milestone ("do not build a complicated
+    mathematical confidence model") and not something the current evidence justifies
+    the complexity of yet.
+- **Rationale:** `run_rca_analysis` derives the actual, authoritative
+  `overall_confidence` as `max()` of the *persisted* hypotheses' own confidences --
+  each of which has itself already been through one deterministic guard: a hypothesis
+  the model cites with zero valid (server-side-validated, ADR-022-style) supporting
+  evidence has its confidence clamped to `MAX_CONFIDENCE_WITHOUT_SUPPORTING_EVIDENCE`
+  (0.2), regardless of what the model itself claimed. The model's own
+  `RCAResultContent.overall_confidence` and `disagreement` fields are still generated
+  (satisfying this milestone's schema requirements) and persisted in the `ToolCall`
+  audit trail for inspectability, but neither is ever propagated into
+  `IncidentState`/routing as authoritative -- `disagreement_gate_node` itself is
+  completely unchanged from Milestone 5/7 and never reads either field.
+- **Consequences:** The disagreement gate's behavior remains exactly as
+  simple/deterministic/unit-testable as before (`docs/ROADMAP.md` Milestone 9's own
+  acceptance criteria) -- RCA becoming real did not require touching it. A hypothesis
+  can never look "strongly supported" in persisted state purely because the model
+  asserted a high number; it has to actually cite real, validated evidence. This is a
+  narrow, explainable rule (one `min()` clamp, one `max()` reduction), not a
+  confidence-modeling system -- if a more sophisticated aggregate confidence approach
+  is ever needed, it is a new decision, not a quiet extension of this one.

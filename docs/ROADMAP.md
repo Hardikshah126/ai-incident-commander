@@ -240,11 +240,46 @@ MVP = Phase 0 + Phase 1 milestones below.
   added as a new gap — see Known issues.
 
 ### Milestone 8: Evidence aggregation & Root Cause Analysis Agent
-- **Status:** NOT_STARTED
+- **Status:** COMPLETE
 - **Dependencies:** Milestone 7.
 - **Acceptance criteria:** produces one or more persisted `Hypothesis` records with
   confidence and evidence linkage; a synthetic "conflicting findings" test case is
   handled without crashing.
+- **Verified 2026-08-17:** Evidence aggregation itself (`evidence_aggregation_node`)
+  was already implemented deterministically at Milestone 5/7 — this milestone's actual
+  scope was the Root Cause Analysis agent (`app/agents/rca.py`), replacing only the
+  `rca` stub. Reasons over already-persisted `Finding`/`Evidence` (via repositories),
+  never the SPE directly, never another agent, never `app.graph`. Produces multiple
+  competing `RCAHypothesis` records (not a single conclusion, no `root_cause` bypass
+  field) — confirmed via a manual smoke test against the real N+1 scenario with plain
+  `MockProvider` auto-fill: 2 hypotheses per RCA pass, 3 passes (bounded loop reached),
+  6 persisted `Hypothesis` rows total, each correctly clamped to confidence ≤ 0.2 since
+  auto-fill's random evidence labels never validly cite real evidence — the
+  anti-hallucination clamp (ADR-024) confirmed working end-to-end, not just in unit
+  tests. Evidence citation reuses ADR-022's agent-controlled-label mechanism
+  end-to-end (`test_no_...` pattern equivalent: `test_hallucinated_evidence_reference_is_dropped_not_persisted`).
+  `overall_confidence` is derived deterministically in app code
+  (`max()` of persisted hypothesis confidences) rather than trusted from the model's
+  own self-reported value (ADR-024) — verified directly
+  (`test_overall_confidence_is_the_max_of_persisted_hypothesis_confidences_not_the_models_own`).
+  Hypotheses and their evidence links persist via the existing, unmodified
+  `HypothesisRepository`/`hypotheses`/`hypothesis_evidence_links` schema (Milestone 2)
+  — no new tables. The existing deterministic `disagreement_gate_node` is completely
+  unchanged; RCA failure degrades gracefully (`rca_error` set, `overall_confidence`
+  forced to `0.0`, graph still reaches `COMPLETE`) rather than crashing, verified at
+  the graph level with a provider that fails specifically on the RCA call. 18 new
+  tests (16 agent-level in `test_rca_agent.py` + 2 graph-level in
+  `test_graph_rca_integration.py`) plus adaptations to 4 pre-existing Milestone 5/6/7
+  graph tests that depended on `rca_node`'s now-removed stub behavior (exact
+  `agent_execution_ids` counts, and two assertions that tested stub-mechanics no
+  longer applicable now that a hypothesis's own confidence and the graph's routing
+  confidence are deliberately independent values — see `docs/SESSION_LOG.md` Session
+  9 and ADR-024). 0 tests require Gemini/network — full backend suite (Milestones
+  2–8): **143 passed, 1 skipped, 0 failed**, run 3× for repeatability with zero
+  residual DB rows. Live Gemini smoke test: not run — RCA uses the exact same
+  `LLMProvider.generate_structured` code path triage's existing
+  `@pytest.mark.integration` test already exercises live, same precedent as
+  Milestone 7's investigation agents.
 
 ### Milestone 9: Disagreement/confidence gate + bounded re-investigation loop
 - **Status:** NOT_STARTED

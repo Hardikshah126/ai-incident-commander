@@ -2465,3 +2465,154 @@ layered over already-persisted structured state, persisted as the final artifact
 (acceptance criteria: the report answers all ten questions listed in the project
 brief, traceably from persisted data) -- **MVP complete at that point.** Do not start
 Milestone 13, or any other milestone, unprompted.
+
+---
+
+## Session 14
+
+**Date:** 2026-08-18
+
+### Objective
+Manually verify the complete real (non-mocked) system end to end -- first with
+`MockProvider`/`_CoherentMockProvider` via the existing `run_incident_workflow` entry
+point, then with real Gemini -- and fix a genuine observability gap discovered while
+reviewing the real run's metrics. No milestone work; explicitly not Milestone 13.
+
+### Completed
+- **Manual full-graph verification (MockProvider/`_CoherentMockProvider`):** ran
+  `run_incident_workflow` directly against `NPlusOneScenario()` via a temporary,
+  user-authored scratch script (`manual_e2e.py`, deleted after use -- never part of the
+  tracked repo). Confirmed the complete graph executes Triage -> Logs/Metrics/
+  Deployment -> Evidence Aggregation -> RCA -> Disagreement Gate -> Verification ->
+  Action Planning -> Human Approval -> Final Report in one call, reaching
+  `WorkflowStatus.COMPLETE` / `ApprovalStatus.APPROVED` / `VerificationStatus.CONFIRMED`
+  (confidence 0.9) when an explicit `ApprovalDecisionRequest(APPROVED)` is supplied on
+  the initial state -- confirming Milestone 12's node reads the pre-supplied decision
+  correctly and the graph has no actual pause/interrupt wired in (a fact reported to
+  the user beforehand, not discovered as a surprise).
+- **Real Gemini smoke test:** ran the existing
+  `tests/test_triage_agent_gemini_integration.py::test_real_gemini_triage_smoke_test`
+  (unchanged, pre-existing since Milestone 6) with a real `GEMINI_API_KEY` loaded from
+  the gitignored `.env` into the process environment (never printed). First attempt
+  failed: `gemini-2.0-flash` (the repo's default `GEMINI_MODEL` since Milestone 4) now
+  404s -- `google.genai.errors.ClientError: 404 NOT_FOUND ... This model
+  models/gemini-2.0-flash is no longer available`, Google's own error naming
+  `gemini-3.6-flash` as the suggested replacement. The user resolved this themselves
+  (outside this session's file changes) by using `gemini-2.5-flash`; re-running the
+  same unmodified test then passed for real (`1 passed in 6.44s`).
+- **Real Gemini end-to-end run:** one real, non-mocked run of `run_incident_workflow`
+  (`get_llm_provider()`, `LLM_PROVIDER=gemini`, `GEMINI_MODEL=gemini-2.5-flash`) against
+  `NPlusOneScenario()`, via a temporary manual script (not committed, no application
+  files touched). Result: `WorkflowStatus.COMPLETE`, 7/7 `AgentExecution`s `SUCCEEDED`,
+  12 `ToolCall`s, 32 `Evidence` rows, 3 hypotheses, `VerificationStatus.CONFIRMED` at
+  0.9 confidence, recommended action "roll back the v1.5.0 deployment," Human Approval
+  `APPROVED`, end-to-end latency 134.12s, no reinvestigation loop -- real Gemini
+  correctly identified the seeded N+1 root cause (deployment -> DB query/connection
+  amplification -> latency -> errors) without any scenario-specific hard-coding.
+- **Instrumentation fix (this session's only code change):** while aggregating token
+  usage from the real run's persisted `ToolCall` rows, found that
+  `run_logs_investigation`/`run_metrics_investigation`/`run_deployment_investigation`
+  each call `LLMProvider.generate_structured` for their `Finding` but -- unlike
+  Triage/RCA/Verification/Action Planning -- never persisted that call as its own
+  `ToolCall`; only the SPE query (`spe.query_logs`/`_metrics`/`_deployments`) was
+  recorded. The real Gemini call happened and was billed/counted by Gemini either way;
+  only the *persisted* model name and `LLMUsage` (prompt/completion/total tokens) were
+  missing, silently undercounting any incident-level token aggregation. Fixed by adding
+  the exact same `add_tool_call(tool_name="llm.generate_structured", input={...},
+  output={"result":..., "model":..., "usage":...}, duration_ms=...)` call every other
+  real agent already makes, timed with the same `started = time.monotonic()` /
+  `duration_ms = int((time.monotonic() - started) * 1000)` pattern -- copied exactly
+  from `app/agents/triage.py`'s established shape, not invented fresh. Both the SPE
+  `ToolCall` and the new LLM `ToolCall` now coexist on every investigation
+  `AgentExecution`; no prompt, schema, routing, or business-logic change; no migration,
+  no new column (per explicit instruction -- `ToolCall.output` is JSONB, already
+  schema-flexible enough).
+- **The real run's own reported token totals (15,880 prompt / 2,143 completion /
+  23,742 total) remain an explicitly-documented undercount** -- 3 of that run's 7 real
+  Gemini calls had no persisted usage at the time. Not recomputed, not retroactively
+  corrected, not re-run; the previous session's report already flagged this as an
+  observation, and this session's docs updates (`ARCHITECTURE.md`,
+  `DEVELOPMENT.md`) preserve that framing rather than fabricating a corrected number.
+  No second real Gemini run was performed as part of this fix, per explicit
+  instruction.
+
+### Files changed
+- `backend/app/agents/logs_investigation.py`, `metrics_investigation.py`,
+  `deployment_investigation.py` (added the `llm.generate_structured` `ToolCall`,
+  timed identically to every other real agent)
+- `backend/tests/test_logs_investigation_agent.py`,
+  `test_metrics_investigation_agent.py`, `test_deployment_investigation_agent.py`
+  (pre-existing `len(tool_calls) == 1` assertions corrected to `2`, now also checking
+  the LLM call's `model`/`usage`/`duration_ms`; one new dedicated test per file --
+  `test_llm_tool_call_is_persisted_alongside_the_spe_tool_call`)
+- `backend/tests/test_graph_investigation.py` (graph-level `len(execution.tool_calls)
+  == 1` corrected to `2` for all three branches)
+- `docs/ARCHITECTURE.md` (Investigation agents section -- new "Instrumentation note"
+  paragraph documenting the gap and the fix)
+- `docs/DEVELOPMENT.md` (Known issues -- new "Resolved" entry with the same context,
+  plus the undercount caveat)
+- `docs/SESSION_LOG.md` (this entry)
+- `README.md` checked, not modified -- its Resume-Relevant Metrics section already
+  said token/cost usage was "not measured," never claimed an aggregate count, so
+  nothing there needed correcting (the instruction to update it was explicitly
+  conditional on a stale claim existing).
+- `.env` (local-only, gitignored, not touched by this session's tool calls; the user's
+  own edits to `GEMINI_MODEL`/`GEMINI_API_KEY` are theirs, not reported here)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout, `POSTGRES_PORT=45432`,
+`LLM_PROVIDER=mock` for the suite -- no Gemini key in this shell):
+- New/updated files alone (3 investigation agent files + `test_graph_investigation.py`):
+  28 passed, 0 failed.
+- Full suite, run 3 times for repeatability: **216 passed, 1 skipped, 0 failed** each
+  time (216 = the prior 213 + 3 new dedicated tests). Zero residual rows confirmed via
+  direct SQL count across all 8 incident-scoped tables after the third run.
+- No migration touched -- none was needed (JSONB `ToolCall.output` already holds the
+  new data without a schema change).
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+None requiring a new ADR -- this is a bugfix to existing instrumentation (add a
+missing, already-established persistence call), not a new architectural choice. No
+schema change, no new abstraction, no deviation from any existing ADR.
+
+### Problems discovered
+- The core finding of this session: the investigation agents' missing
+  `llm.generate_structured` `ToolCall` persistence (described above and now fixed).
+  Root cause: Milestone 7 predates the `{result, model, usage}` `ToolCall` convention
+  that Triage (Milestone 6) had already established one milestone earlier -- possible
+  the pattern simply wasn't back-ported when Milestone 7 was implemented. Not
+  discovered by the test suite (no test asserted total token usage per incident); only
+  surfaced by manually aggregating real, persisted Gemini usage across a full run.
+- `gemini-2.0-flash` (this repo's default `GEMINI_MODEL` since Milestone 4) is no
+  longer being served by the API (404, Google suggests `gemini-3.6-flash`) -- not
+  fixed in this session's file changes (the user resolved it locally with
+  `gemini-2.5-flash`); `.env`'s tracked-example default (`gemini-2.0-flash`) still
+  needs a deliberate update in a future session if the project wants its documented
+  default model to stay live.
+
+### Known issues
+- `.env.example`/`app/config.py`'s `GEMINI_MODEL` default (`gemini-2.0-flash`) is
+  confirmed stale (404 from the real API, see above) -- not corrected this session
+  since no file-modification was in scope for the verification/smoke-test portion of
+  this session, and the instrumentation fix itself was scoped to the ToolCall gap only.
+- Same carried-over items as Session 13 (Next.js `npm audit`, `finished_at`-before-
+  `started_at` clock skew, `AgentName.ACTION_PLANNING`'s one-way enum migration), plus:
+  no DB-level uniqueness constraint on `approvals.action_id` (ADR-027, Session 13).
+
+### Current project state
+Milestones 0-12 complete per `docs/ROADMAP.md`, now verified against a real,
+non-mocked Gemini end-to-end run in addition to the existing mocked test suite. This
+session's instrumentation fix is **uncommitted**, per explicit instruction not to
+commit yet. Session 13's README + Milestone 12 work was committed
+(`2ae58bd556abeb137780f09878e76876850713f8`) in the prior turn of this same session
+before this instrumentation work began.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit this session's
+instrumentation fix (review diff, confirm no secrets/generated files staged,
+conventional commit message), and/or (b) begin **Milestone 13: Incident report
+generation** (`docs/ROADMAP.md`, Phase 1). Do not start Milestone 13, or any other
+milestone, unprompted.

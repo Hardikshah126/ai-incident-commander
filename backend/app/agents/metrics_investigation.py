@@ -159,10 +159,27 @@ def run_metrics_investigation(
             )
 
         prompt = build_metrics_prompt(per_metric, labels, triage_result)
+        started = time.monotonic()
         response = llm.generate_structured(prompt, FindingContent, system_prompt=METRICS_SYSTEM_PROMPT)
+        duration_ms = int((time.monotonic() - started) * 1000)
     except LLMProviderError as exc:
         agent_executions.mark_failed(execution.id, error_message=str(exc))
         raise
+
+    agent_executions.add_tool_call(
+        agent_execution_id=execution.id,
+        tool_name="llm.generate_structured",
+        input={
+            "prompt_version": METRICS_PROMPT_VERSION,
+            "point_count": sum(len(pts) for pts in per_metric.values()),
+        },
+        output={
+            "result": response.data.model_dump(mode="json"),
+            "model": response.model,
+            "usage": response.usage.model_dump() if response.usage else None,
+        },
+        duration_ms=duration_ms,
+    )
 
     label_to_id = {label: evidence_rows[mn].id for mn, label in labels.items()}
     cited_ids = [label_to_id[ref] for ref in response.data.evidence_refs if ref in label_to_id]

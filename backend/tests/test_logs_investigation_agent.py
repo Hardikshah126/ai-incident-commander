@@ -181,9 +181,55 @@ def test_agent_execution_persists_tool_call_with_model_and_usage(db_session: Ses
     execution = agent_executions.get(outcome.execution_id)
     assert execution.status is ExecutionStatus.SUCCEEDED
     tool_calls = list(execution.tool_calls)
-    assert len(tool_calls) == 1
-    assert tool_calls[0].tool_name == "spe.query_logs"
-    assert tool_calls[0].output["count"] == len(outcome.evidence_ids)
+    # both the SPE query and the LLM call are persisted -- neither replaces
+    # the other (see app/agents/logs_investigation.py, the instrumentation
+    # fix that added the second tool call).
+    assert len(tool_calls) == 2
+    spe_call = next(tc for tc in tool_calls if tc.tool_name == "spe.query_logs")
+    assert spe_call.output["count"] == len(outcome.evidence_ids)
+    llm_call = next(tc for tc in tool_calls if tc.tool_name == "llm.generate_structured")
+    assert llm_call.output["model"] == "mock-gemini-2.0-flash"
+    assert llm_call.output["result"]["summary"] == outcome.finding.summary
+    assert llm_call.output["usage"] is not None
+    assert llm_call.duration_ms is not None
+
+
+def test_llm_tool_call_is_persisted_alongside_the_spe_tool_call(db_session: Session) -> None:
+    # Instrumentation fix: `llm.generate_structured` used to be called but
+    # never persisted as its own ToolCall (unlike triage/rca/verification/
+    # action_planner). Both records must now exist, independently.
+    incident_id, agent_executions, evidence, findings = _setup(db_session)
+    llm = MockProvider(model="mock-gemini-2.5-flash")
+
+    outcome = run_logs_investigation(
+        incident_id=incident_id,
+        triage_result=_TRIAGE_RESULT,
+        scenario=NPlusOneScenario(),
+        llm=llm,
+        agent_executions=agent_executions,
+        evidence=evidence,
+        findings=findings,
+    )
+
+    execution = agent_executions.get(outcome.execution_id)
+    tool_calls = list(execution.tool_calls)
+    assert {tc.tool_name for tc in tool_calls} == {"spe.query_logs", "llm.generate_structured"}
+
+    spe_call = next(tc for tc in tool_calls if tc.tool_name == "spe.query_logs")
+    llm_call = next(tc for tc in tool_calls if tc.tool_name == "llm.generate_structured")
+
+    # the SPE record is untouched by the fix
+    assert spe_call.output["count"] == len(outcome.evidence_ids)
+
+    # the LLM record carries the same input/output/duration shape as
+    # every other real agent's llm.generate_structured tool call
+    assert llm_call.input["prompt_version"] == "logs-v1"
+    assert llm_call.input["entry_count"] == len(outcome.evidence_ids)
+    assert llm_call.output["model"] == "mock-gemini-2.5-flash"
+    assert llm_call.output["result"]["summary"] == outcome.finding.summary
+    assert llm_call.output["usage"]["total_tokens"] > 0
+    assert isinstance(llm_call.duration_ms, int)
+    assert llm_call.duration_ms >= 0
 
 
 def test_investigation_still_runs_with_no_triage_result(db_session: Session) -> None:

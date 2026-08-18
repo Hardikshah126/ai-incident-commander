@@ -337,6 +337,22 @@ to self-report which agent it is, and never given a root-cause field to fill in 
 `FindingContent`/`Finding`, ADR-022), then persist a `Finding` linked only to the
 evidence the model validly cited.
 
+**Instrumentation note (fixed after Milestone 12):** each investigation agent's
+`AgentExecution` now persists **two** `ToolCall` rows, not one — the SPE query
+(`spe.query_logs`/`spe.query_metrics`/`spe.query_deployments`) *and* a second
+`llm.generate_structured` row (same `{result, model, usage}` shape and `duration_ms`
+timing as Triage/RCA/Verification/Action Planning, above). Through Milestone 12, the
+three investigation agents called `LLMProvider.generate_structured` for their
+`Finding` but never persisted that call as its own `ToolCall` — the real API request
+happened and was billed/counted by the provider, but its model name and `LLMUsage`
+(prompt/completion/total tokens) were never written to the database, silently
+undercounting any query that aggregates token usage per incident. Discovered during a
+real-Gemini end-to-end run's metrics review (not a schema or behavior bug — evidence,
+findings, and citations were always correct); fixed by adding the same
+`add_tool_call(tool_name="llm.generate_structured", ...)` call every other real agent
+already made, timed with the same `time.monotonic()` pattern. No schema change, no new
+column, no prompt/schema/routing change — purely an added persistence call.
+
 - **`FindingContent`** (what the LLM generates): `summary`, `confidence` (0–1),
   `evidence_refs` (citation labels, see below), `reasoning_summary`. **`Finding`**
   extends it with `source` ("logs"/"metrics"/"deployment"), filled in by the agent

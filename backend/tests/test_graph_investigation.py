@@ -110,9 +110,13 @@ def test_findings_and_evidence_are_traceable_to_persisted_db_rows(
             execution = next(e for e in executions if e.agent_name.value == _AGENT_NAME_BY_BRANCH[branch])
             assert execution.id in result.agent_execution_ids
 
-            # which tool call retrieved the supporting data?
-            assert len(execution.tool_calls) == 1
-            assert execution.tool_calls[0].tool_name == _TOOL_NAME_BY_BRANCH[branch]
+            # which tool calls did this agent make -- the SPE query that
+            # retrieved the supporting data, and the LLM call that
+            # interpreted it (both persisted; see the investigation
+            # agents' `llm.generate_structured` instrumentation fix)?
+            assert len(execution.tool_calls) == 2
+            tool_names = {tc.tool_name for tc in execution.tool_calls}
+            assert tool_names == {_TOOL_NAME_BY_BRANCH[branch], "llm.generate_structured"}
 
             # which finding did this agent produce, with what confidence?
             finding_row = findings_repo.get(branch_result.finding_id)

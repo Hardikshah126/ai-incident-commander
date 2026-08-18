@@ -607,6 +607,26 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   change that") — see `docs/DECISIONS.md` ADR-026 for the explicit instruction that
   triggered it. Not an oversight or scope creep; flagging here so a future reviewer
   has the pointer to the recorded reasoning.
+- **Resolved:** the Logs/Metrics/Deployment investigation agents made a real
+  `LLMProvider.generate_structured` call for their `Finding` but never persisted it as
+  its own `ToolCall` (unlike Triage/RCA/Verification/Action Planning, which all do) —
+  so that call's model name and `LLMUsage` (prompt/completion/total tokens) were never
+  written to the database, only its SPE query was. Discovered while reviewing metrics
+  from a real end-to-end Gemini run against `NPlusOneScenario` (the run itself
+  succeeded — Triage → Logs/Metrics/Deployment → RCA → Verification `CONFIRMED` (0.9
+  confidence) → Action Planning → Human Approval `APPROVED` → Final Report, 7/7
+  `AgentExecution`s `SUCCEEDED` — the gap only affected the *token-usage totals*
+  measured from persisted data afterward, not the investigation itself). **That run's
+  own reported aggregate token counts (15,880 prompt / 2,143 completion / 23,742
+  total) remain an undercount from before this fix** — 3 of the incident's 7 real
+  Gemini calls had no persisted usage at the time, and are not being retroactively
+  recomputed or fabricated; they're documented as an observation, not corrected
+  numbers. Fixed by adding the same `add_tool_call(tool_name="llm.generate_structured",
+  ...)` call every other real agent already makes, timed with the same
+  `time.monotonic()` pattern each of those agents already uses — see
+  `docs/ARCHITECTURE.md`'s Investigation agents section and `docs/SESSION_LOG.md` for
+  the full fix. No schema change, no prompt/schema/routing change; a second Gemini
+  end-to-end run to get complete numbers has not been performed as part of this fix.
 - `AgentName.ACTION_PLANNING` was added to the Postgres `agent_name` enum via
   `ALTER TYPE ... ADD VALUE` (migration `defa7817b599`), which Postgres cannot
   reverse without recreating the whole enum type — that migration's `downgrade()`

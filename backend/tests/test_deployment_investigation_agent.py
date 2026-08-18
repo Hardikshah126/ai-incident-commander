@@ -198,11 +198,49 @@ def test_agent_execution_persists_tool_call_and_evidence_raw_payload(db_session:
 
     execution = agent_executions.get(outcome.execution_id)
     tool_calls = list(execution.tool_calls)
-    assert len(tool_calls) == 1
-    assert tool_calls[0].tool_name == "spe.query_deployments"
-    assert tool_calls[0].output["count"] == 1
+    # both the SPE query and the LLM call are persisted -- neither replaces
+    # the other (see app/agents/deployment_investigation.py, the
+    # instrumentation fix that added the second tool call).
+    assert len(tool_calls) == 2
+    spe_call = next(tc for tc in tool_calls if tc.tool_name == "spe.query_deployments")
+    assert spe_call.output["count"] == 1
+    llm_call = next(tc for tc in tool_calls if tc.tool_name == "llm.generate_structured")
+    assert llm_call.output["model"] == "mock-gemini-2.0-flash"
+    assert llm_call.output["usage"] is not None
+    assert llm_call.duration_ms is not None
 
     evidence_row = evidence.get(outcome.evidence_ids[0])
     assert evidence_row.raw_payload["service"] == "candidate-search-service"
     assert "commit_sha" in evidence_row.raw_payload
     assert "changed_files" in evidence_row.raw_payload
+
+
+def test_llm_tool_call_is_persisted_alongside_the_spe_tool_call(db_session: Session) -> None:
+    # Instrumentation fix: `llm.generate_structured` used to be called but
+    # never persisted as its own ToolCall (unlike triage/rca/verification/
+    # action_planner). Both records must now exist, independently.
+    incident_id, agent_executions, evidence, findings = _setup(db_session)
+    llm = MockProvider(model="mock-gemini-2.5-flash")
+
+    outcome = run_deployment_investigation(
+        incident_id=incident_id,
+        triage_result=_TRIAGE_RESULT,
+        scenario=NPlusOneScenario(),
+        llm=llm,
+        agent_executions=agent_executions,
+        evidence=evidence,
+        findings=findings,
+    )
+
+    execution = agent_executions.get(outcome.execution_id)
+    tool_calls = list(execution.tool_calls)
+    assert {tc.tool_name for tc in tool_calls} == {"spe.query_deployments", "llm.generate_structured"}
+
+    llm_call = next(tc for tc in tool_calls if tc.tool_name == "llm.generate_structured")
+    assert llm_call.input["prompt_version"] == "deployment-v1"
+    assert llm_call.input["deployment_count"] == len(outcome.evidence_ids)
+    assert llm_call.output["model"] == "mock-gemini-2.5-flash"
+    assert llm_call.output["result"]["summary"] == outcome.finding.summary
+    assert llm_call.output["usage"]["total_tokens"] > 0
+    assert isinstance(llm_call.duration_ms, int)
+    assert llm_call.duration_ms >= 0

@@ -170,12 +170,50 @@ def test_agent_execution_persists_tool_call_with_all_five_metric_counts(db_sessi
 
     execution = agent_executions.get(outcome.execution_id)
     tool_calls = list(execution.tool_calls)
-    assert len(tool_calls) == 1
-    assert tool_calls[0].tool_name == "spe.query_metrics"
-    assert set(tool_calls[0].output.keys()) == {
+    # both the SPE query and the LLM call are persisted -- neither replaces
+    # the other (see app/agents/metrics_investigation.py, the
+    # instrumentation fix that added the second tool call).
+    assert len(tool_calls) == 2
+    spe_call = next(tc for tc in tool_calls if tc.tool_name == "spe.query_metrics")
+    assert set(spe_call.output.keys()) == {
         "request_count",
         "error_rate",
         "latency_p99_ms",
         "db_connection_utilization_pct",
         "db_query_count",
     }
+    llm_call = next(tc for tc in tool_calls if tc.tool_name == "llm.generate_structured")
+    assert llm_call.output["model"] == "mock-gemini-2.0-flash"
+    assert llm_call.output["usage"] is not None
+    assert llm_call.duration_ms is not None
+
+
+def test_llm_tool_call_is_persisted_alongside_the_spe_tool_call(db_session: Session) -> None:
+    # Instrumentation fix: `llm.generate_structured` used to be called but
+    # never persisted as its own ToolCall (unlike triage/rca/verification/
+    # action_planner). Both records must now exist, independently.
+    incident_id, agent_executions, evidence, findings = _setup(db_session)
+    llm = MockProvider(model="mock-gemini-2.5-flash")
+
+    outcome = run_metrics_investigation(
+        incident_id=incident_id,
+        triage_result=_TRIAGE_RESULT,
+        scenario=NPlusOneScenario(),
+        llm=llm,
+        agent_executions=agent_executions,
+        evidence=evidence,
+        findings=findings,
+    )
+
+    execution = agent_executions.get(outcome.execution_id)
+    tool_calls = list(execution.tool_calls)
+    assert {tc.tool_name for tc in tool_calls} == {"spe.query_metrics", "llm.generate_structured"}
+
+    llm_call = next(tc for tc in tool_calls if tc.tool_name == "llm.generate_structured")
+    assert llm_call.input["prompt_version"] == "metrics-v1"
+    assert llm_call.input["point_count"] > 0
+    assert llm_call.output["model"] == "mock-gemini-2.5-flash"
+    assert llm_call.output["result"]["summary"] == outcome.finding.summary
+    assert llm_call.output["usage"]["total_tokens"] > 0
+    assert isinstance(llm_call.duration_ms, int)
+    assert llm_call.duration_ms >= 0

@@ -1,3 +1,10 @@
+from app.agents.action_planner import (
+    ActionPlanContent,
+    ActionPlanOutcome,
+    RecommendedActionResult,
+    build_action_plan_prompt,
+    run_action_planning,
+)
 from app.agents.deployment_investigation import run_deployment_investigation
 from app.agents.finding import Finding, FindingContent, InvestigationOutcome, InvestigationSource
 from app.agents.logs_investigation import run_logs_investigation
@@ -27,6 +34,11 @@ from app.agents.verification import (
 )
 
 __all__ = [
+    "ActionPlanContent",
+    "ActionPlanOutcome",
+    "RecommendedActionResult",
+    "build_action_plan_prompt",
+    "run_action_planning",
     "Severity",
     "TriageInputError",
     "TriageOutcome",

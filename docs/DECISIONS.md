@@ -535,3 +535,68 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   specifically REJECTED vs. INCONCLUSIVE" or "was this evidence specifically
   contradicting" directly from SQL (rather than from the JSONB audit trail), that is
   a new, deliberate schema decision -- not an incremental extension of this one.
+
+## ADR-026: Action Planner uses LLMProvider for reasoning (documented exception to CLAUDE.md §4's default), and RecommendedAction gained four new columns
+- **Date:** 2026-08-18 (Milestone 11)
+- **Context:** CLAUDE.md §4 states: "The Action Planner is a deterministic service,
+  not an LLM agent, unless a specific, documented reason emerges to change that."
+  `docs/ROADMAP.md`'s original Milestone 11 text matched this ("deterministic rule
+  table," "no LLM call in this component"). This milestone's actual task instructions
+  explicitly directed the opposite: "Use LLMProvider for structured reasoning, but
+  enforce deterministic safety rules in application code" -- an explicit user
+  instruction is precisely the trigger CLAUDE.md's "unless" clause anticipates. This
+  ADR is that documented reason, per CLAUDE.md's own requirement to record such a
+  deviation.
+
+  Separately, the requested `RecommendedAction` shape (action, rationale, risk level,
+  expected impact, rollback plan, `requires_human_approval`, confidence) has four
+  fields (`expected_impact`, `rollback_plan`, `requires_human_approval`, `confidence`)
+  with no existing column to hold them -- unlike Milestone 10's `VerificationResult`
+  situation (ADR-025), where the existing columns were merely *coarser* than the
+  domain model and could absorb it losslessly, here there is genuinely nowhere for
+  this data to live at all.
+- **Alternatives considered:**
+  - Keep the Action Planner fully deterministic (a rule table, per the original
+    roadmap text), ignoring this milestone's explicit instruction -- rejected: the
+    instruction is unambiguous and is exactly the documented-exception case CLAUDE.md
+    itself describes, not a casual scope-creep request.
+  - Push `expected_impact`/`rollback_plan`/`requires_human_approval`/`confidence`
+    into the existing `rationale` text field (à la ADR-025's approach for
+    verification) instead of adding columns -- rejected here specifically because,
+    unlike ADR-025's fields, `requires_human_approval` is not an audit-trail nuance;
+    it is a field Milestone 12 (Human Approval Workflow) will need to query directly
+    ("which actions are pending approval") to gate real behavior, not just to inspect
+    after the fact. Burying it in free text would make that milestone materially
+    harder for no benefit, and the milestone's own instructions permit this
+    ("do not add new *tables* unless genuinely required" -- columns on an existing
+    table are a different, much smaller kind of change, not addressed by that
+    restriction).
+- **Rationale:** `app/agents/action_planner.py` calls `LLMProvider.generate_structured`
+  only when verification actually `CONFIRMED` a hypothesis (never on REJECTED/
+  INCONCLUSIVE/no-hypothesis-at-all, which escalate deterministically with zero LLM
+  calls -- structurally enforcing "unverified hypotheses cannot produce a confident
+  remediation recommendation" and "failed verification cannot produce a successful
+  remediation state," not by hoping the model declines). The model has no
+  `requires_human_approval` or `confirmed`-style field to report at all; application
+  code derives `requires_human_approval` purely from `risk_level` (`!= SAFE`,
+  matching `docs/ROADMAP.md` Milestone 12's own planned design of "gating any action
+  above SAFE risk" -- a strict superset of "high-risk actions require approval") and
+  caps the persisted `confidence` at `min(model_confidence, verification_confidence)`
+  -- a remediation can never look more certain than the diagnosis it rests on. A new
+  Alembic migration (`defa7817b599`) adds `expected_impact`/`rollback_plan` (`Text`,
+  `NOT NULL`), `requires_human_approval` (`Boolean`, `NOT NULL`), and `confidence`
+  (`Numeric(3,2)`, `NOT NULL`, `0<=x<=1` check, matching `findings`/`hypotheses`'
+  existing confidence-column convention) to `recommended_actions`, plus a new
+  `AgentName.ACTION_PLANNING` enum value (additive -- Postgres has no `DROP VALUE`,
+  so the migration's `downgrade()` intentionally leaves it in place rather than
+  faking reversibility). No new tables.
+- **Consequences:** The Action Planner is now real and LLM-backed, matching every
+  other agent's "LLM reasons, application code enforces safety" pattern in this
+  codebase, with `run_action_planning` independently unit-testable exactly like
+  every other agent (`docs/ROADMAP.md`'s original "unit tests cover the rule table
+  directly" intent is preserved -- the *deterministic safety rules* are what's
+  directly unit-tested, not a full rule table, since there no longer is one).
+  `recommended_actions` now has real, structured, queryable columns Milestone 12 can
+  build on directly. If a future milestone decides the Action Planner should revert
+  to fully deterministic, that is itself a new decision to record, not an implicit
+  reversal of this one.

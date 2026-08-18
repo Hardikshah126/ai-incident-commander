@@ -9,10 +9,12 @@ docs/DECISIONS.md ADR-020.
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 
+from app.agents import action_planner as _action_planner
 from app.agents import finding as _finding
 from app.agents import rca as _rca
 from app.agents import triage as _triage
 from app.agents import verification as _verification
+from app.db import models as _db_models
 from app.graph import state as _state
 
 # Every custom type that can appear in IncidentState -- explicit, not
@@ -29,7 +31,6 @@ _ALLOWED_STATE_TYPES = (
             "BranchStatus",
             "ApprovalStatus",
             "BranchResult",
-            "ActionStub",
             "ReportStub",
             "IncidentState",
         )
@@ -38,6 +39,13 @@ _ALLOWED_STATE_TYPES = (
     | {(_finding.__name__, name) for name in ("Finding", "FindingContent")}
     | {(_rca.__name__, name) for name in ("RCAHypothesis",)}
     | {(_verification.__name__, name) for name in ("VerificationResult", "VerificationStatus")}
+    | {(_action_planner.__name__, name) for name in ("RecommendedActionResult",)}
+    # RiskLevel is reused directly from app.db.models (no domain-level
+    # duplicate needed -- unlike VerificationOutcome, it maps 1:1 with no
+    # lossy conversion, see docs/DECISIONS.md ADR-026) and is embedded
+    # directly in RecommendedActionResult, so it needs its own entry here
+    # too, keyed by its real module rather than the agent module that uses it.
+    | {(_db_models.__name__, "RiskLevel")}
 )
 
 

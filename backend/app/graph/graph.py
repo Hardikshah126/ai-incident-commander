@@ -3,12 +3,12 @@
 Kept separate from the API layer -- this module only orchestrates the
 node functions in app/graph/nodes.py. `build_graph` is the one place that
 wires real infrastructure (an `LLMProvider`, a `ScenarioEnvironment`, a DB
-session factory) into the `triage`, investigation, `rca`, and
-`verification` nodes; every node from `action_planning` onward stays a
-pure stub with no infrastructure dependency at all (as does
+session factory) into the `triage`, investigation, `rca`, `verification`,
+and `action_planning` nodes; every node from `human_approval` onward stays
+a pure stub with no infrastructure dependency at all (as does
 `disagreement_gate` itself, permanently -- see app/graph/nodes.py's module
 docstring). See docs/DECISIONS.md ADR-020, ADR-021, ADR-022, ADR-024,
-ADR-025.
+ADR-025, ADR-026.
 """
 
 from collections.abc import Callable
@@ -20,11 +20,11 @@ from sqlalchemy.orm import Session
 
 from app.db.session import SessionLocal
 from app.graph.nodes import (
-    action_planning_node,
     disagreement_gate_node,
     evidence_aggregation_node,
     final_report_node,
     human_approval_node,
+    make_action_planning_node,
     make_investigation_node,
     make_rca_node,
     make_triage_node,
@@ -84,7 +84,7 @@ def build_graph(
     graph.add_node("disagreement_gate", disagreement_gate_node)
     graph.add_node("prepare_reinvestigation", prepare_reinvestigation_node)
     graph.add_node("verification", make_verification_node(resolved_llm, scenario, session_factory))
-    graph.add_node("action_planning", action_planning_node)
+    graph.add_node("action_planning", make_action_planning_node(resolved_llm, session_factory))
     graph.add_node("human_approval", human_approval_node)
     graph.add_node("final_report", final_report_node)
 

@@ -1,14 +1,16 @@
 # ARCHITECTURE.md — AI Incident Commander
 
-**Status: partially implemented.** §5 (persistence model, Milestone 2), §8 (Simulated
-Production Environment, Milestone 3), §6 (LLM provider abstraction, Milestone 4), §3
-(agent graph, Milestone 5 skeleton — 6 of 12 nodes now real: `triage` since Milestone
-6, the 3 investigation branches since Milestone 7, `rca` since Milestone 8,
-`verification` since Milestone 10), the Tools boundary (§3, Milestone 7), and 6 of 7
-rows of §4 (Milestone 6–10) are implemented — see `docs/ROADMAP.md` for what's built
-vs. still target-only. The rest of §4 (Action Planner) remains the *target*
-architecture that Milestone 11+ must converge on. Update this file only when the
-actual architecture changes, per the Session End Protocol in `CLAUDE.md`.
+**Status: partially implemented.** §5 (persistence model, Milestone 2, extended
+Milestone 11 -- see below), §8 (Simulated Production Environment, Milestone 3), §6
+(LLM provider abstraction, Milestone 4), §3 (agent graph, Milestone 5 skeleton — 7 of
+12 nodes now real: `triage` since Milestone 6, the 3 investigation branches since
+Milestone 7, `rca` since Milestone 8, `verification` since Milestone 10,
+`action_planning` since Milestone 11), the Tools boundary (§3, Milestone 7), and all
+7 rows of §4 (Milestone 6–11) are implemented — see `docs/ROADMAP.md` for what's built
+vs. still target-only. What remains target-only is now entirely Phase 1's
+non-agent milestones (Milestone 12's human-approval workflow, Milestone 13's report
+generation) and Phase 2+. Update this file only when the actual architecture changes,
+per the Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -159,7 +161,7 @@ collected so far, findings so far, hypotheses so far, retry/loop counters (to bo
 disagreement loop), and the current node's structured output. All of this is a Pydantic
 model, not a free-form dict.
 
-### Implementation (Milestone 5 skeleton; Milestones 6–10 make 6 of 12 nodes real)
+### Implementation (Milestone 5 skeleton; Milestones 6–11 make 7 of 12 nodes real)
 
 **Nodes** (`app/graph/nodes.py`), matching the diagram above 1:1, plus one loop-support
 node: `triage` (**real** — `app.agents.triage`, Milestone 6), `logs_investigation` /
@@ -173,32 +175,34 @@ Milestone 5 — verified against Milestone 9's own acceptance criteria and found
 already satisfy them without modification, see `docs/ROADMAP.md` Milestone 9),
 `prepare_reinvestigation` (increments the iteration counter and re-triggers the 3
 investigation nodes — the "route back to investigation agents" arrow in the diagram),
-`verification` (**real** — `app.agents.verification`, Milestone 10; every node from
-`action_planning` onward is still a Milestone 5 stub), `action_planning`,
-`human_approval`, `final_report`.
+`verification` (**real** — `app.agents.verification`, Milestone 10), `action_planning`
+(**real** — `app.agents.action_planner`, Milestone 11; every node from
+`human_approval` onward is still a Milestone 5 stub), `human_approval`, `final_report`.
 
 **State** (`IncidentState`, `app/graph/state.py`) is workflow-execution state, not a
 copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. `incident_context`
 (`TriageResult`, Milestone 6), `findings`/`*_result.finding` (`Finding`, Milestone 7),
-`hypotheses` (`RCAHypothesis`, Milestone 8), and `verification_result`
-(`VerificationResult`, Milestone 10) now hold real agent output backed by real
+`hypotheses` (`RCAHypothesis`, Milestone 8), `verification_result`
+(`VerificationResult`, Milestone 10), and `recommended_actions`
+(`RecommendedActionResult`, Milestone 11) now hold real agent output backed by real
 persisted rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
 `BranchResult.evidence_ids`, `RCAHypothesis.hypothesis_id`,
 `RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`,
 `VerificationResult.hypothesis_id`,
 `VerificationResult.supporting_evidence_ids`/`contradicting_evidence_ids`/
-`observation_ids`). `Action`/`Report` stub sub-models remain stand-ins until Milestone
-11+ makes Action-Planning/Human-Approval real, deliberately field-named differently
-from their DB counterparts (`summary` not `finding_text`, ...) so neither is ever
-mistaken for the other. `agent_execution_ids` is the one field with a reducer
+`observation_ids`, `RecommendedActionResult.action_id`). `Report` remains a stand-in
+until Milestone 12+ makes Human-Approval real, deliberately field-named differently
+from its DB counterparts (`summary` not `finding_text`, ...) so it's never mistaken
+for the real schema. `agent_execution_ids` is the one field with a reducer
 (`Annotated[list[UUID], operator.add]`) — it's the only field genuinely written by
 multiple parallel nodes in the same superstep; every other list field is written by
 exactly one node, so no other reducers are needed. `triage_error`/`rca_error`/
-`verification_error` are a matched set — each real node that can degrade gracefully
-instead of crashing the graph gets its own dedicated error field, deliberately
-separate from `errors` (owned entirely by `evidence_aggregation_node`, overwritten
-every pass), so a triage, RCA, or verification failure is never silently clobbered by
-a later aggregation pass in the reinvestigation loop.
+`verification_error`/`action_planning_error` are a matched set — each real node that
+can degrade gracefully instead of crashing the graph gets its own dedicated error
+field, deliberately separate from `errors` (owned entirely by
+`evidence_aggregation_node`, overwritten every pass), so a triage, RCA, verification,
+or action-planning failure is never silently clobbered by a later aggregation pass in
+the reinvestigation loop.
 
 **Bounded disagreement loop:** `disagreement_gate` is deterministic — disagreement is
 declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
@@ -232,14 +236,19 @@ explicitly unresolved). If verification itself fails (SPE tool failure, LLM fail
 malformed response, or persistence failure), `make_verification_node`'s identical
 outer safety net sets `verification_error` and an explicit `INCONCLUSIVE`/
 `unresolved=True` result — the graph never reports a successful verification after an
-internal failure.
+internal failure. If action planning itself fails, `make_action_planning_node`'s
+identical outer safety net sets `action_planning_error` and leaves
+`recommended_actions` empty rather than crashing the graph or looking like a plan was
+produced. Action planning also has its own internal, non-failure short-circuit: when
+verification did not `CONFIRM` a hypothesis, it deterministically escalates without
+ever calling the LLM at all — see the Action Planner subsection below.
 
 **Checkpointing:** `app/graph/checkpoint.py`'s `new_checkpointer()` — LangGraph's
 built-in `InMemorySaver`, process-local only. No Redis (see ADR-020); Redis-backed
 checkpointing remains a documented future option in §5's Redis usage list, not
 implemented until a milestone actually needs cross-restart/long-lived resumption.
 
-**Boundaries:** every node except the 6 real ones still imports nothing from
+**Boundaries:** every node except the 7 real ones still imports nothing from
 `app/db/`, `app/repositories/`, `app/llm/`, `app/spe/`, or `app/tools/`. Each real
 agent's implementation lives entirely in its own `app/agents/<name>.py` module (only
 imports `LLMProvider`, the relevant repositories, and — for investigation and
@@ -252,7 +261,8 @@ The one place `app/graph/` itself touches infrastructure is `graph.py`'s
 `ScenarioEnvironment` (`NPlusOneScenario()` by default, Milestone 3/ADR-023), and a DB
 session factory (`SessionLocal`) into `nodes.make_triage_node` /
 `nodes.make_investigation_node` / `nodes.make_rca_node` / `nodes.make_verification_node`
-at graph-construction time — this is the composition root, not a node body containing
+/ `nodes.make_action_planning_node` at graph-construction time — this is the
+composition root, not a node body containing
 infrastructure logic. `make_investigation_node` is one shared factory parametrized by
 which agent's run-function to call, since the wiring (persist the execution, catch the
 branch's own failure, build a `BranchResult`) is identical across all three
@@ -500,6 +510,62 @@ and an explicit `INCONCLUSIVE`/`unresolved=True` result rather than crashing the
 or looking like a successful verification. `state.disagreement` is checked *before*
 any of this runs at all — see "Bounded disagreement loop" above.
 
+### Action Planner (`app/agents/action_planner.py`, Milestone 11)
+
+CLAUDE.md §4 designates the Action Planner "a deterministic service, not an LLM
+agent, unless a specific, documented reason emerges to change that." Milestone 11's
+own task instructions are that documented reason (`docs/DECISIONS.md` ADR-026,
+recorded per CLAUDE.md's own requirement): the planner uses `LLMProvider` to reason
+about *which* remediation to recommend and how risky it is, while every safety
+decision remains deterministic, application-owned code. It never executes anything —
+no rollback tool or deployment API exists anywhere in this codebase — its prompt
+explicitly forbids the model from claiming otherwise, and it takes the
+already-produced `RCAHypothesis`/`VerificationResult` directly rather than
+re-reading Evidence itself (verification's own `reasoning_summary` is the
+evidentiary basis for remediation).
+
+- **Confirmed-only gate, structurally enforced:** the LLM is called *only* when
+  `verification_result.status is CONFIRMED`. REJECTED, INCONCLUSIVE, and
+  no-viable-hypothesis (`hypothesis_id=None`) all deterministically produce the same
+  safe escalation (`"escalate to on-call engineer for manual investigation"`, risk
+  `SAFE`, `requires_human_approval=False`, confidence `0.0`) with **zero LLM calls** —
+  this is how "unverified hypotheses cannot produce a confident remediation
+  recommendation" and "failed verification cannot produce a successful remediation
+  state" are enforced: structurally, not by prompt instruction alone.
+- **`ActionPlanContent`** (what the LLM generates, only on the confirmed path):
+  `action`, `rationale`, `risk_level` (`app.db.models.RiskLevel`, reused directly —
+  no domain-level duplicate needed, since it maps 1:1 with no lossy conversion, unlike
+  `VerificationOutcome`), `expected_impact`, `rollback_plan`, `confidence`. No
+  `requires_human_approval` field — the model is never asked for it.
+- **Deterministic safety rules, never trusted from the LLM:** `requires_human_approval`
+  is derived purely from `risk_level` (`!= SAFE` → `True`) — matching
+  `docs/ROADMAP.md` Milestone 12's own planned design ("gating any action above SAFE
+  risk"), a strict superset of "high-risk actions always require approval." The
+  persisted `confidence` is capped at `min(model_confidence, verification_result.confidence)`
+  — a remediation can never look more certain than the diagnosis it rests on, even on
+  the confirmed path where verification's own confidence may still be modest.
+- **Derived from evidence, not hard-coded:** the prompt contains only the confirmed
+  hypothesis's description/reasoning and verification's own reasoning — nothing in
+  `action_planner.py` special-cases "N+1," "rollback," or any other scenario-specific
+  text; a rollback recommendation for the N+1 scenario (or any other concrete
+  recommendation for any other confirmed cause) is something the model derives from
+  that context, verified by `backend/tests/test_action_planner.py::test_recommendation_is_derived_from_evidence_not_hard_coded`
+  (a differently-caused hypothesis produces a differently-shaped recommendation).
+
+Persistence: a real `AgentExecution` (`agent_name=ACTION_PLANNING`) per call
+(including the escalate path, which still records a `ToolCall`
+(`tool_name="action_planner.select_strategy"`) describing why it escalated, just
+never an `llm.generate_structured` call); one `RecommendedAction` row via the
+existing, now-extended `ActionRepository.create_action` (ADR-026 added
+`expected_impact`/`rollback_plan`/`requires_human_approval`/`confidence` columns —
+migration `defa7817b599` — since, unlike Milestone 10's situation, there was
+genuinely no existing column for this structured data to live in). Failure handling:
+`app.graph.nodes.make_action_planning_node` is the same kind of broad outer safety
+net as every other real node — a planning failure (LLM, malformed response, or
+persistence) sets `IncidentState.action_planning_error` and leaves
+`recommended_actions` empty rather than crashing the graph or looking like a plan
+was produced.
+
 ---
 
 ## 4. Agent responsibilities
@@ -512,7 +578,7 @@ any of this runs at all — see "Bounded disagreement loop" above.
 | Deployment Investigation | **LLM + tools — implemented, Milestone 7** | `TriageResult` (or none) | structured `Finding` (source="deployment") from deploy/change evidence |
 | Root Cause Analysis | **LLM — implemented, Milestone 8** | persisted `Finding[]`/`Evidence` (via repositories, not the SPE) | multiple competing `RCAHypothesis[]` with confidence + supporting/contradicting evidence links — see Root Cause Analysis Agent above |
 | Verification | **LLM + tools — implemented, Milestone 10** | highest-confidence viable `RCAHypothesis` + fresh SPE re-query | `VerificationResult` (CONFIRMED/REJECTED/INCONCLUSIVE + confidence + supporting/contradicting observations + reasoning) — see Verification Agent above |
-| Action Planner | deterministic | verified root cause | `RecommendedAction[]` with risk level |
+| Action Planner | **LLM + deterministic safety rules — implemented, Milestone 11 (ADR-026)** | confirmed `RCAHypothesis` + `VerificationResult` | structured `RecommendedActionResult` (action, rationale, risk level, expected impact, rollback plan, `requires_human_approval`, confidence) — see Action Planner above |
 
 RAG usage: investigation and root-cause agents may retrieve relevant runbook/knowledge
 snippets from a pgvector-backed store (operational knowledge base) as additional context
@@ -523,11 +589,13 @@ snippets from a pgvector-backed store (operational knowledge base) as additional
 ## 5. Persistence model (Postgres — source of truth)
 
 **Status: implemented at Milestone 2** (`backend/app/db/models.py`, migration
-`backend/alembic/versions/227ab4ca473c_initial_schema.py`). 14 tables — the 11 below
-plus 3 join tables that give the "evidence refs" relationships a concrete relational
-shape (see `docs/DECISIONS.md` ADR-015). All PKs are UUIDs (Python-generated, not
-DB-generated). All FKs are `ON DELETE CASCADE`. `confidence` columns have a
-`0 <= x <= 1` check constraint.
+`backend/alembic/versions/227ab4ca473c_initial_schema.py`), extended at Milestone 11
+(migration `defa7817b599_add_action_planner_fields.py` — four new `recommended_actions`
+columns plus a new `AgentName.ACTION_PLANNING` enum value; ADR-026). 14 tables — the
+11 below plus 3 join tables that give the "evidence refs" relationships a concrete
+relational shape (see `docs/DECISIONS.md` ADR-015). All PKs are UUIDs
+(Python-generated, not DB-generated). All FKs are `ON DELETE CASCADE`. `confidence`
+columns have a `0 <= x <= 1` check constraint.
 
 - `incidents` — title, raw_trigger (JSONB), status, service, severity, detected_at,
   created_at, updated_at
@@ -547,6 +615,8 @@ DB-generated). All FKs are `ON DELETE CASCADE`. `confidence` columns have a
 - `verification_result_evidence_links` — join table: verification_result_id +
   evidence_id (composite PK)
 - `recommended_actions` — incident_id (FK), description, risk_level, rationale,
+  expected_impact, rollback_plan, requires_human_approval, confidence (0-1 checked,
+  Milestone 11/ADR-026 — the initial schema had no room for the last four columns),
   created_at
 - `approvals` — action_id (FK), approver, decision, decided_at
 - `incident_reports` — incident_id (FK, unique — one report per incident), narrative,

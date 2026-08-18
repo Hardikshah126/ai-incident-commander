@@ -352,12 +352,52 @@ MVP = Phase 0 + Phase 1 milestones below.
   existing integration test already exercises.
 
 ### Milestone 11: Action Planner + risk tagging
-- **Status:** NOT_STARTED
-- **Objective:** Deterministic rule table mapping verified root causes to candidate
-  actions with risk levels.
+- **Status:** COMPLETE
+- **Objective:** ~~Deterministic rule table mapping verified root causes to candidate
+  actions with risk levels.~~ **Superseded by explicit instruction at implementation
+  time** (`docs/DECISIONS.md` ADR-026): the planner uses `LLMProvider` for reasoning
+  about *which* action to recommend, with every safety decision (approval gating,
+  confidence ceiling, whether to attempt remediation at all) enforced deterministically
+  in application code. This is the documented exception CLAUDE.md §4 itself allows
+  ("unless a specific, documented reason emerges to change that").
 - **Dependencies:** Milestone 10.
-- **Acceptance criteria:** no LLM call in this component; unit tests cover the rule
-  table directly; N+1 scenario yields a sensible recommended action.
+- **Acceptance criteria:** ~~no LLM call in this component~~ — revised: **no LLM call
+  unless verification actually CONFIRMED a hypothesis** (REJECTED/INCONCLUSIVE/no
+  hypothesis all escalate deterministically with zero LLM calls); unit tests cover the
+  deterministic safety rules directly (approval gating, confidence ceiling, the
+  confirmed-only gate); the N+1 scenario yields a sensible recommended action, derived
+  from evidence rather than hard-coded.
+- **Verified 2026-08-18:** `app/agents/action_planner.py` replaces only the
+  `action_planning` stub. `run_action_planning` calls the LLM exclusively on the
+  `CONFIRMED` path; REJECTED/INCONCLUSIVE/no-viable-hypothesis all deterministically
+  escalate (`"escalate to on-call engineer for manual investigation"`, risk SAFE,
+  `requires_human_approval=False`) with a verified-zero LLM call count
+  (`test_rejected_verification_escalates_without_calling_the_model`,
+  `test_inconclusive_verification_escalates_without_calling_the_model`, both use a
+  provider that raises if ever invoked). `requires_human_approval` is derived
+  purely from `risk_level` (`!= SAFE`, matching Milestone 12's own planned "gating any
+  action above SAFE risk" design) and confirmed at all four risk levels
+  (`test_requires_human_approval_is_derived_deterministically_from_risk`, 4 cases);
+  persisted `confidence` is capped at `min(model_confidence, verification_confidence)`,
+  confirmed directly. Derivation-not-hard-coding confirmed by giving two structurally
+  different confirmed hypotheses (an N+1/deployment cause vs. an unrelated third-party
+  API cause) and observing two correspondingly different recommended actions
+  (`test_recommendation_is_derived_from_evidence_not_hard_coded`) — nothing in
+  `action_planner.py` special-cases scenario-specific text. `RecommendedAction`
+  gained four columns it genuinely had no room for (`expected_impact`,
+  `rollback_plan`, `requires_human_approval`, `confidence`) via migration
+  `defa7817b599`, plus a new `AgentName.ACTION_PLANNING` enum value — both documented
+  in ADR-026, no new tables, full `upgrade → downgrade → upgrade` cycle verified
+  clean. 18 new tests (15 agent-level in `test_action_planner.py` + 3 graph-level in
+  `test_graph_action_planning_integration.py`, plus 2 pre-existing
+  `agent_execution_ids`-count assertions updated for the 7th real node, plus 1
+  pre-existing Milestone 2 lifecycle test adapted for `ActionRepository.create_action`'s
+  new required parameters) — full backend suite (Milestones 2–11): **191 passed, 1
+  skipped, 0 failed**, run 3× for repeatability with zero residual DB rows. Live
+  Gemini smoke test: not run — no `GEMINI_API_KEY` in this environment (same
+  carried-over caveat as Milestones 4/6/7/8/10); the Action Planner uses the exact
+  same `GeminiProvider` code path triage's existing integration test already
+  exercises.
 
 ### Milestone 12: Human approval workflow
 - **Status:** NOT_STARTED

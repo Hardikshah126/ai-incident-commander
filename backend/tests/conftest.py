@@ -7,12 +7,13 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.agents.action_planner import ActionPlanContent
 from app.agents.finding import FindingContent
 from app.agents.rca import RCAHypothesisContent, RCAResultContent
 from app.agents.triage import Severity, TriageResult
 from app.agents.verification import VerificationContent, VerificationStatus
 from app.config import get_settings
-from app.db.models import Incident
+from app.db.models import Incident, RiskLevel
 from app.llm import MockProvider
 from app.repositories.incident_repository import IncidentRepository
 
@@ -98,6 +99,12 @@ class _CoherentMockProvider(MockProvider):
     verification branch (Milestone 10) does the same for "[V_n]" labels --
     `build_verification_package` always creates exactly 6 observation rows
     regardless of service match, so a "V1" citation is always available.
+    The action-planning branch (Milestone 11) only ever calls the LLM when
+    verification was CONFIRMED (see app.agents.action_planner -- a
+    non-CONFIRMED verification short-circuits to a deterministic escalation
+    with no LLM call at all), so this fixture's `VerificationContent`
+    branch above already guarantees an `ActionPlanContent` call happens on
+    the agreement path.
     """
 
     def __init__(
@@ -152,6 +159,15 @@ class _CoherentMockProvider(MockProvider):
                     confidence=self._finding_confidence,
                     reasoning_summary="coherent test-fixture verification reasoning",
                     unresolved_questions=[],
+                )
+            elif schema is ActionPlanContent:
+                self.next_data = ActionPlanContent(
+                    action="coherent test-fixture recommended action",
+                    rationale="coherent test-fixture rationale",
+                    risk_level=RiskLevel.LOW,
+                    expected_impact="coherent test-fixture expected impact",
+                    rollback_plan="coherent test-fixture rollback plan",
+                    confidence=self._finding_confidence,
                 )
         return super().generate_structured(prompt, schema, system_prompt=system_prompt)
 

@@ -2054,3 +2054,258 @@ verification outcome to a candidate action with a risk level, replacing only the
 `action_planning` stub (acceptance criteria: no LLM call; unit tests cover the rule
 table directly; the N+1 scenario yields a sensible recommended action). Do not start
 Milestone 11, or any other milestone, unprompted.
+
+*(Note: "uncommitted" above became stale later the same day -- Milestone 10 was
+committed as `a2c3b46` before Session 12 below began. Session log entries are
+append-only and not retroactively corrected.)*
+
+---
+
+## Session 12
+
+**Date:** 2026-08-18
+
+### Objective
+Implement Milestone 11 (Action Planner + Risk Tagging): replace only the
+`action_planning` stub with a real planner. Per explicit task instructions this
+session, deviating from the original roadmap text: use `LLMProvider` for reasoning
+about which remediation to recommend, with every safety decision (approval gating,
+confidence ceiling, whether to attempt remediation at all) enforced deterministically
+in application code -- not the fully deterministic rule table originally planned.
+No Action Planner "intelligence" beyond this, no remediation execution, no rollback
+APIs, graph topology unchanged beyond wiring in the one real node.
+
+### Completed
+- **Explicit deviation from CLAUDE.md §4's default, recorded per its own
+  requirement (ADR-026, the central decision this session):** CLAUDE.md §4 states
+  the Action Planner is "a deterministic service, not an LLM agent, unless a
+  specific, documented reason emerges to change that." This milestone's own task
+  instructions were exactly that documented reason ("Use LLMProvider for structured
+  reasoning, but enforce deterministic safety rules in application code") -- treated
+  as the explicit user approval CLAUDE.md's Change Control section requires for such
+  a deviation, and recorded as ADR-026 afterward rather than applied silently.
+- **Schema gap identified and resolved with a genuinely additive migration (also
+  ADR-026):** the requested `RecommendedAction` shape needed four fields
+  (`expected_impact`, `rollback_plan`, `requires_human_approval`, `confidence`) with
+  no existing column to hold any of them -- unlike Milestone 10's situation
+  (ADR-025), where the existing columns were merely *coarser* than the domain model,
+  here there was nowhere for this data to live at all. Unlike Milestones 8/10 (which
+  avoided any schema change), this milestone's own instructions only restrict adding
+  new *tables* ("do not add new tables unless genuinely required"), not columns --
+  and `requires_human_approval` specifically is not just an audit-trail nuance;
+  Milestone 12 (Human Approval Workflow) will need to query it directly to gate real
+  behavior. Added migration `defa7817b599_add_action_planner_fields.py`: four new
+  `recommended_actions` columns (with a `confidence` CHECK constraint matching
+  `findings`/`hypotheses`' existing convention) plus a new
+  `AgentName.ACTION_PLANNING` enum value (`ALTER TYPE ... ADD VALUE`, needed since
+  the Action Planner now persists a real `AgentExecution` like every other real
+  agent). Verified via a full `downgrade -1` -> `upgrade head` -> `alembic check`
+  cycle (zero drift) -- Postgres has no `DROP VALUE`, so the enum addition is
+  documented as intentionally one-way rather than faking a `downgrade()` that can't
+  really reverse it.
+- `backend/app/agents/action_planner.py` (new):
+  - `ActionPlanContent`/`RecommendedActionResult`: two-tier split matching every
+    other agent's pattern. `ActionPlanContent` (LLM-generated) has no
+    `requires_human_approval` field at all -- application code derives it purely
+    from `risk_level` (`!= SAFE`, matching `docs/ROADMAP.md` Milestone 12's own
+    planned "gating any action above SAFE risk" design, a strict superset of
+    "high-risk actions require approval"). `risk_level` reuses
+    `app.db.models.RiskLevel` directly (no domain-level duplicate needed -- unlike
+    `VerificationOutcome`, it maps 1:1 with no lossy conversion).
+  - `run_action_planning`: calls the LLM **only** when
+    `verification_result.status is CONFIRMED`. REJECTED, INCONCLUSIVE, and
+    no-viable-hypothesis (`hypothesis_id=None`) all deterministically produce the
+    identical safe escalation (`ESCALATE_DESCRIPTION`, risk SAFE,
+    `requires_human_approval=False`, confidence `0.0`) with **zero LLM calls** --
+    this is how "unverified hypotheses cannot produce a confident remediation
+    recommendation" and "failed verification cannot produce a successful
+    remediation state" are enforced structurally, not by prompt instruction alone
+    (mirrors `make_verification_node`'s `state.disagreement` short-circuit exactly).
+  - Confidence ceiling: the persisted `confidence` is `min(model_confidence,
+    verification_result.confidence)` -- a remediation can never look more certain
+    than the diagnosis it rests on, even on the confirmed path where verification's
+    own confidence may still be modest.
+  - No hard-coded scenario knowledge anywhere: the prompt contains only the
+    confirmed hypothesis's description/reasoning and verification's own reasoning;
+    nothing in the module special-cases "N+1," "rollback," or any other text.
+- `backend/app/db/models.py`: `RecommendedAction` gained `expected_impact`,
+  `rollback_plan`, `requires_human_approval`, `confidence` columns (+ CHECK
+  constraint); `AgentName` gained `ACTION_PLANNING`.
+  `backend/app/repositories/action_repository.py`: `create_action` extended with
+  the four new required parameters.
+- `backend/app/graph/nodes.py`: replaced the stub `action_planning_node` with
+  **`make_action_planning_node(llm, session_factory)`** -- same factory pattern as
+  every other real node (no `ScenarioEnvironment` needed here, unlike RCA/
+  verification, since the planner never touches the SPE). Looks up the verified
+  hypothesis from `state.hypotheses` by `verification_result.hypothesis_id`
+  (`None` if not found/no verification result at all -- defensive, the graph
+  topology guarantees this is unreachable in practice, but handled identically to
+  the non-CONFIRMED case rather than crashing). Same broad-except/commit-or-
+  rollback outer safety net as every other real node on failure, setting
+  `action_planning_error` and leaving `recommended_actions` empty -- the graph
+  never reports a successful plan after an internal failure.
+- `backend/app/graph/state.py`: removed `ActionStub`; `recommended_actions:
+  list[RecommendedActionResult]` (imported from `app.agents.action_planner`); added
+  `action_planning_error: str | None = None`, matching the established
+  `triage_error`/`rca_error`/`verification_error` pattern exactly.
+  `human_approval_node`/`final_report_node` (Milestone 5 stubs) needed **zero
+  changes** -- `final_report_node` only reads `len(state.recommended_actions)` and
+  `state.verification_result.summary`, both still provided identically.
+- `backend/app/graph/graph.py`/`checkpoint.py`: wired `make_action_planning_node`;
+  checkpoint allowlist updated for `RecommendedActionResult` (from
+  `app.agents.action_planner`) and, for the first time, a DB-model enum embedded
+  directly in a state-flowing Pydantic field (`RiskLevel`, keyed by its real module
+  `app.db.models` rather than the agent module that uses it) -- dead `ActionStub`
+  entry removed.
+- `backend/tests/conftest.py`: extended `_CoherentMockProvider` for
+  `ActionPlanContent` -- since the escalate path never calls the LLM at all, the
+  existing `VerificationContent` branch (always CONFIRMED) already guarantees an
+  `ActionPlanContent` call happens on the coherent-provider agreement path, so no
+  new short-circuit logic was needed in the fixture itself.
+- Manually ran the graph end to end against the real N+1 scenario with plain
+  `MockProvider` auto-fill (not the coherent fixture) via the automated graph tests
+  (disagreement never resolved with generic auto-fill, same as Milestones 8/10's own
+  demos -- unrelated to this milestone -- so action planning correctly hit the
+  deterministic escalate path with zero LLM calls, confirmed via the dedicated
+  `test_unresolved_disagreement_produces_a_safe_escalation_action_not_a_remediation`
+  graph-level test rather than a separate manual smoke test this session, since the
+  automated coverage already demonstrates it end-to-end).
+- Wrote 18 new tests: `test_action_planner.py` (15, agent-level, real Postgres,
+  `MockProvider` for the LLM boundary only) -- a confirmed verification producing a
+  real recommended action; **the same agent module producing two structurally
+  different recommendations for two structurally different confirmed hypotheses**
+  (proving derivation, not hard-coding); REJECTED/INCONCLUSIVE/no-hypothesis-at-all
+  all escalating with a provider that raises if the LLM is ever called (proving zero
+  LLM calls, not just "the test happened not to check"); `requires_human_approval`
+  derived correctly at all 4 risk levels (parametrized); a HIGH-risk action
+  persisting with approval required; the confidence-ceiling clamp; provider failure
+  and malformed response both marking the execution failed and raising;
+  AgentExecution/ToolCall persistence with model/usage; full RecommendedAction
+  field persistence. `test_graph_action_planning_integration.py` (3, graph-level)
+  -- full graph produces a real, DB-traceable action on the agreement path;
+  action-planning-specific provider failure (forced via a locally-wrapped provider
+  that raises only on the `ActionPlanContent` schema) degrades the graph gracefully
+  to COMPLETE with `recommended_actions == []` rather than crashing or reporting
+  false success; and the unresolved-disagreement path produces the safe escalation
+  action, not a remediation.
+- Adapted 3 pre-existing tests: 2 `agent_execution_ids`-count assertions (7th real
+  node added its own execution id: 6 -> 7, in `test_graph_execution.py`/
+  `test_graph_triage_integration.py`); 1 Milestone 2 lifecycle test
+  (`test_investigation_lifecycle.py::test_incident_action_approval_and_report_chain`)
+  updated for `ActionRepository.create_action`'s four new required parameters --
+  `test_graph_disagreement_loop.py` again required zero edits.
+- Ran the full backend suite 3 times in a row to confirm repeatability: **191
+  passed, 1 skipped (Gemini, no key), 0 failed**, each time. Verified zero residual
+  rows across all application tables afterward via direct SQL count each time.
+- Did **not** add a live-Gemini integration test for the Action Planner -- same
+  precedent as Milestones 7/8/10: it uses the exact same
+  `LLMProvider.generate_structured` code path triage's existing
+  `@pytest.mark.integration` test already exercises live.
+
+### Files changed
+- `backend/app/agents/action_planner.py` (new)
+- `backend/app/agents/__init__.py` (exports `ActionPlanContent`, `ActionPlanOutcome`,
+  `RecommendedActionResult`, `build_action_plan_prompt`, `run_action_planning`)
+- `backend/app/db/models.py` (`RecommendedAction` gained 4 columns + CHECK
+  constraint; `AgentName` gained `ACTION_PLANNING`; `Boolean` import added)
+- `backend/alembic/versions/defa7817b599_add_action_planner_fields.py` (new)
+- `backend/app/repositories/action_repository.py` (`create_action` extended)
+- `backend/app/graph/state.py` (`ActionStub` removed; `recommended_actions:
+  list[RecommendedActionResult]`; `action_planning_error` field added)
+- `backend/app/graph/nodes.py` (stub `action_planning_node` removed;
+  `make_action_planning_node` factory added)
+- `backend/app/graph/graph.py` (wires `make_action_planning_node`)
+- `backend/app/graph/checkpoint.py` (allowlist updated for
+  `RecommendedActionResult` and `app.db.models.RiskLevel`; dead `ActionStub` entry
+  removed)
+- `backend/tests/conftest.py` (`_CoherentMockProvider` extended for
+  `ActionPlanContent`)
+- `backend/tests/test_action_planner.py`, `test_graph_action_planning_integration.py`
+  (new)
+- `backend/tests/test_graph_execution.py`, `test_graph_triage_integration.py`
+  (`agent_execution_ids` count 6 -> 7)
+- `backend/tests/test_investigation_lifecycle.py` (`create_action` call updated
+  for the 4 new required parameters)
+- `docs/ARCHITECTURE.md` (§3 implementation section, new Action Planner subsection,
+  §4 table row, §5 persistence section, top status line)
+- `docs/DECISIONS.md` (ADR-026 appended)
+- `docs/ROADMAP.md` (Milestone 11 marked COMPLETE with dated verification note,
+  including the explicit deviation from the original acceptance criteria)
+- `docs/DEVELOPMENT.md` (top status banner corrected to Milestones 1-11 -- was stale
+  at "1-6" since Session 7; LangGraph section: Milestone-11 note, expanded test file
+  list, manual-run example prints recommended actions; migrations section: new
+  autogenerate-doesn't-detect-enum-value-additions caveat; new "Action Planner"
+  subsection; 3 new Known issues entries)
+- `docs/SESSION_LOG.md` (this entry)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout):
+- New Milestone 11 files alone (`test_action_planner.py` +
+  `test_graph_action_planning_integration.py`): 18 passed, 0 failed.
+- Full suite, run 3 times for repeatability: **191 passed, 1 skipped, 0 failed** each
+  time. Zero residual rows confirmed via direct SQL after each run.
+- Migration cycle (`alembic downgrade -1` -> `upgrade head` -> `alembic check`):
+  clean, zero drift.
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-026: the Action Planner uses `LLMProvider` for reasoning (a documented exception
+to CLAUDE.md §4's "deterministic service" default, triggered by this milestone's own
+explicit task instructions) with every safety decision enforced deterministically in
+application code; `RecommendedAction` gained four new columns via an additive
+migration since the requested fields had no existing column to occupy, plus a new
+`AgentName.ACTION_PLANNING` enum value. Full context, alternatives considered, and
+consequences in `docs/DECISIONS.md`.
+
+### Problems discovered
+- The CLAUDE.md §4 / task-instruction tension described above (not a bug --
+  identified, resolved via the "unless...documented reason" clause CLAUDE.md itself
+  provides, and recorded as ADR-026 rather than applied silently).
+- The RecommendedAction schema gap described above (genuinely new columns needed,
+  resolved via one additive migration, documented in the same ADR).
+- 3 pre-existing tests needed adaptation (2 count assertions, 1 repository-call
+  signature update) -- expected and necessary given the milestone explicitly
+  required both a new real node and new required repository parameters; adapted
+  rather than routed around.
+
+### Known issues
+- Live Gemini smoke test not run for the Action Planner -- no `GEMINI_API_KEY` in
+  this environment; same documented limitation as Milestones 4/6/7/8/10, and the
+  code path is proven via triage's existing Gemini integration test.
+- `AgentName.ACTION_PLANNING`'s enum addition cannot be reversed by
+  `downgrade()` (Postgres has no `DROP VALUE`) -- documented, not a bug.
+- The Action Planner being LLM-backed is itself a documented, intentional
+  deviation from CLAUDE.md §4's default (ADR-026) -- flagging here so a future
+  reviewer doesn't mistake it for scope creep.
+- Carried over, untouched: native-Windows-Postgres port-5432 workaround (Session 2;
+  this session again used the `POSTGRES_PORT=45432` fallback), Next.js `npm audit`
+  items (Session 1), the `finished_at`-before-`started_at` clock-skew cosmetic issue
+  (Session 7).
+
+### Current project state
+Milestones 0-11 complete per `docs/ROADMAP.md`. Repo has eight commits (`23ee188`
+Milestones 0-2, `b4bb43c` Milestone 3, `cc4a2ac` Milestone 4, `b338b9c` Milestone 5,
+`90f2cac` Milestone 6, `397c7b6` Milestone 7, `d9b4c03` Milestone 8, `a564e18`
+Milestone 9 (docs-only), `a2c3b46` Milestone 10, as of this session's start), pushed
+to `origin/master` (`https://github.com/Hardikshah126/ai-incident-commander`). This
+session's Milestone 11 work is **uncommitted**, per no explicit instruction to
+commit yet. Triage, Logs/Metrics/Deployment Investigation, RCA, Verification, and
+Action Planning are now all real agents (7 of 12 graph nodes); Human-Approval and
+Final-Report are still Milestone 5 stubs. No RAG, no frontend functionality. The
+backend still only exposes `GET /health` over HTTP -- the graph (including all 7
+real agents) is only reachable from Python code/tests, not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current Milestone
+11 work (review diff, confirm no secrets/generated files staged, conventional
+commit message), and/or (b) begin **Milestone 12: Human approval workflow**
+(`docs/ROADMAP.md`, Phase 1) -- an API + state machine gating any action above
+`SAFE` risk on an explicit, persisted `Approval` record (acceptance criteria: an
+unapproved risky action cannot transition to "executed"; approval/rejection is
+persisted with actor and timestamp) -- the first milestone in this project to need a
+real API surface (the backend has only exposed `GET /health` since Milestone 1), so
+it should be scoped carefully against `docs/ARCHITECTURE.md`'s existing (currently
+target-only) API boundary before assuming how much new infrastructure it actually
+requires. Do not start Milestone 12, or any other milestone, unprompted.

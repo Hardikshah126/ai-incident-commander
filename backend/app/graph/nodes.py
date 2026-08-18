@@ -1,14 +1,14 @@
 """Nodes for the incident investigation graph.
 
 `triage` (Milestone 6), the three investigation branches -- `logs`,
-`metrics`, `deployment` (Milestone 7) -- `rca` (Milestone 8), and
-`verification` (Milestone 10) are real, LLM-backed nodes; see
-app.agents.triage / app.agents.logs_investigation /
+`metrics`, `deployment` (Milestone 7) -- `rca` (Milestone 8),
+`verification` (Milestone 10), and `action_planning` (Milestone 11) are
+real, LLM-backed nodes; see app.agents.triage / app.agents.logs_investigation /
 app.agents.metrics_investigation / app.agents.deployment_investigation /
-app.agents.rca / app.agents.verification. Every node from
-`action_planning` onward remains a deterministic stub: no LLM calls, no
-database access, a pure function of `IncidentState` that returns a
-predictable partial update. Real agent reasoning (Milestone 11+) will
+app.agents.rca / app.agents.verification / app.agents.action_planner. Every
+node from `human_approval` onward remains a deterministic stub: no LLM
+calls, no database access, a pure function of `IncidentState` that returns
+a predictable partial update. Real agent reasoning (Milestone 12+) will
 replace these bodies one at a time without changing the graph shape or
 state contract. `disagreement_gate`/`route_after_disagreement_gate` are
 also deterministic stubs, but permanently so -- they are the bounded
@@ -22,6 +22,7 @@ from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
+from app.agents.action_planner import RecommendedActionResult, run_action_planning
 from app.agents.deployment_investigation import run_deployment_investigation
 from app.agents.finding import Finding, InvestigationOutcome
 from app.agents.logs_investigation import run_logs_investigation
@@ -30,7 +31,6 @@ from app.agents.rca import InvestigationBranchOutcome, run_rca_analysis
 from app.agents.triage import run_triage
 from app.agents.verification import VerificationResult, VerificationStatus, run_verification
 from app.graph.state import (
-    ActionStub,
     ApprovalStatus,
     BranchName,
     BranchResult,
@@ -40,6 +40,7 @@ from app.graph.state import (
     WorkflowStatus,
 )
 from app.llm.base import LLMProvider
+from app.repositories.action_repository import ActionRepository
 from app.repositories.agent_execution_repository import AgentExecutionRepository
 from app.repositories.evidence_repository import EvidenceRepository
 from app.repositories.finding_repository import FindingRepository
@@ -425,12 +426,74 @@ def make_verification_node(
     return verification_node
 
 
-def action_planning_node(state: IncidentState) -> dict:
-    if state.verification_result and state.verification_result.unresolved:
-        action = ActionStub(summary="escalate to on-call engineer for manual investigation", risk="SAFE")
-    else:
-        action = ActionStub(summary="stub recommended remediation action", risk="LOW")
-    return {"status": WorkflowStatus.AWAITING_APPROVAL, "recommended_actions": [*state.recommended_actions, action]}
+def make_action_planning_node(
+    llm: LLMProvider, session_factory: Callable[[], Session]
+) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function -- same reasoning as every other real
+    node: the real Action Planner needs an `LLMProvider` and a DB session.
+
+    Unlike RCA/verification, this node needs no `ScenarioEnvironment` --
+    the planner reasons only over the already-produced hypothesis and
+    verification result (see app.agents.action_planner's module
+    docstring), never the SPE.
+    """
+
+    def action_planning_node(state: IncidentState) -> dict:
+        verification_result = state.verification_result
+        if verification_result is None:
+            # Defensive only -- the graph topology guarantees verification
+            # always runs before action_planning, so this should be
+            # unreachable in practice. Treat identically to a non-CONFIRMED
+            # verification rather than crashing or inventing a result.
+            verification_result = VerificationResult(
+                hypothesis_id=None,
+                status=VerificationStatus.INCONCLUSIVE,
+                confirmed=False,
+                unresolved=True,
+                confidence=0.0,
+                reasoning_summary="no verification result was available",
+                summary="no verification result was available",
+            )
+        hypothesis = next(
+            (h for h in state.hypotheses if h.hypothesis_id == verification_result.hypothesis_id), None
+        )
+
+        with session_factory() as session:
+            agent_executions = AgentExecutionRepository(session)
+            actions_repo = ActionRepository(session)
+            try:
+                outcome = run_action_planning(
+                    incident_id=state.incident_id,
+                    hypothesis=hypothesis,
+                    verification_result=verification_result,
+                    llm=llm,
+                    agent_executions=agent_executions,
+                    actions=actions_repo,
+                )
+            except Exception as exc:
+                # Broad on purpose -- same documented outer safety net as
+                # every other real node: an action-planning failure (LLM,
+                # malformed response, or persistence) must not crash the
+                # graph, and must never leave a recommended action looking
+                # successfully planned when it wasn't.
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                return {
+                    "status": WorkflowStatus.AWAITING_APPROVAL,
+                    "action_planning_error": f"action_planning: {exc}",
+                }
+            session.commit()
+
+        return {
+            "status": WorkflowStatus.AWAITING_APPROVAL,
+            "recommended_actions": [*state.recommended_actions, outcome.result],
+            "action_planning_error": None,
+            "agent_execution_ids": [outcome.execution_id],
+        }
+
+    return action_planning_node
 
 
 def human_approval_node(state: IncidentState) -> dict:

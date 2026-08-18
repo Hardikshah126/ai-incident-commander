@@ -19,12 +19,20 @@ class ActionRepository:
         description: str,
         risk_level: RiskLevel,
         rationale: str,
+        expected_impact: str,
+        rollback_plan: str,
+        requires_human_approval: bool,
+        confidence: float,
     ) -> RecommendedAction:
         action = RecommendedAction(
             incident_id=incident_id,
             description=description,
             risk_level=risk_level,
             rationale=rationale,
+            expected_impact=expected_impact,
+            rollback_plan=rollback_plan,
+            requires_human_approval=requires_human_approval,
+            confidence=confidence,
         )
         self._session.add(action)
         self._session.flush()

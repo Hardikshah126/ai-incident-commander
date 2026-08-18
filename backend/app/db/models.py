@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Numeric, Text
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Numeric, Text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -39,6 +39,7 @@ class AgentName(str, enum.Enum):
     DEPLOYMENT_INVESTIGATION = "DEPLOYMENT_INVESTIGATION"
     ROOT_CAUSE_ANALYSIS = "ROOT_CAUSE_ANALYSIS"
     VERIFICATION = "VERIFICATION"
+    ACTION_PLANNING = "ACTION_PLANNING"
 
 
 class ExecutionStatus(str, enum.Enum):
@@ -341,6 +342,9 @@ class VerificationResultEvidenceLink(Base):
 
 class RecommendedAction(Base):
     __tablename__ = "recommended_actions"
+    __table_args__ = (
+        CheckConstraint("confidence >= 0 AND confidence <= 1", name="confidence_range"),
+    )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     incident_id: Mapped[uuid.UUID] = mapped_column(
@@ -354,6 +358,13 @@ class RecommendedAction(Base):
         SAEnum(RiskLevel, name="risk_level"), nullable=False
     )
     rationale: Mapped[str] = mapped_column(Text, nullable=False)
+    # Added Milestone 11 (Action Planner) -- see docs/DECISIONS.md ADR-026 for why
+    # this milestone's structured RecommendedAction fields genuinely needed new
+    # columns rather than fitting into the existing ones.
+    expected_impact: Mapped[str] = mapped_column(Text, nullable=False)
+    rollback_plan: Mapped[str] = mapped_column(Text, nullable=False)
+    requires_human_approval: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    confidence: Mapped[float] = mapped_column(Numeric(3, 2), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

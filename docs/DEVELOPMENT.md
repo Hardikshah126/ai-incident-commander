@@ -1,18 +1,20 @@
 # DEVELOPMENT.md — AI Incident Commander
 
-**Status: Milestones 1–6 complete.** A Docker Compose stack (Postgres with pgvector,
+**Status: Milestones 1–11 complete.** A Docker Compose stack (Postgres with pgvector,
 Redis, a FastAPI backend, a Next.js frontend skeleton) exists and has been verified to
 build and run end to end. The backend has a full data model, Alembic migrations, and a
 repository/DAO layer (see `docs/ARCHITECTURE.md` §5) backed by real Postgres
 integration tests, a deterministic, in-memory Simulated Production Environment (§8)
 for the N+1-query scenario, a provider-agnostic LLM boundary (§6) with a Gemini
 implementation and a deterministic, network-free `MockProvider` (the default — the
-whole project runs at ₹0 with zero Gemini configuration), a LangGraph orchestration
-skeleton (§3) proving the workflow shape — including the bounded disagreement loop —
-works, and its first real agent: the Triage Agent (§3/§4, Milestone 6), classifying
-and planning investigations (never diagnosing) via `LLMProvider` with persisted
-`AgentExecution`/`ToolCall` records. Logs/Metrics/Deployment/RCA/Verification agents
-are still stubs — see `docs/ROADMAP.md` for what Milestone 7 onward adds.
+whole project runs at ₹0 with zero Gemini configuration), and a LangGraph
+orchestration graph (§3) whose full agent chain is now real: Triage (Milestone 6) →
+Logs/Metrics/Deployment Investigation (Milestone 7) → Root Cause Analysis
+(Milestone 8) → the bounded disagreement gate (Milestone 5, verified against
+Milestone 9) → Verification (Milestone 10) → Action Planner (Milestone 11, LLM +
+deterministic safety rules — see `docs/DECISIONS.md` ADR-026). Only Human-Approval
+and Final-Report remain Milestone 5 stubs — see `docs/ROADMAP.md` for what Milestone
+12 onward adds.
 
 ---
 
@@ -238,7 +240,12 @@ Alembic does not reliably autogenerate `DROP TYPE` statements for Postgres nativ
 enums used by dropped/changed columns, which breaks a later `downgrade` → `upgrade`
 cycle with `type "..." already exists`. The initial migration
 (`227ab4ca473c_initial_schema.py`) adds these explicitly in `downgrade()` — follow that
-pattern for any new enum types.
+pattern for any new enum types. Autogenerate also doesn't detect *adding a value* to
+an existing enum at all (it only diffs table/column shape) — write
+`op.execute("ALTER TYPE ... ADD VALUE IF NOT EXISTS '...'")` by hand (see
+`defa7817b599_add_action_planner_fields.py` for `AgentName.ACTION_PLANNING`); Postgres
+has no `DROP VALUE`, so such a migration's `downgrade()` cannot truly reverse that one
+statement and should say so explicitly rather than pretending to.
 
 Inside Docker, the backend image includes `alembic/` and `alembic.ini`, so migrations
 can also be run in the container (always targets `postgres:5432` on the internal
@@ -386,20 +393,20 @@ one real call, never in the default `pytest` run.
 schema, loop-bound semantics, and checkpointing approach. No Gemini/network required
 by default (every real node uses `MockProvider` by default via `get_llm_provider()`),
 but running the graph **does** need Postgres up (`docker compose up -d postgres`) --
-as of Milestone 10, `triage`, all three investigation branches, `rca`, and
-`verification` are real agents that each persist an `AgentExecution` row per call. If
-Postgres is unreachable or `incident_id` doesn't reference a real `Incident` row, each
-real node degrades gracefully instead of crashing (`triage_error`/
-`BranchResult(status=FAILED)`/`rca_error`/`verification_error` respectively — see
-`docs/ARCHITECTURE.md` §3) — but a *meaningful* run needs a real `Incident` row first
-(see below).
+as of Milestone 11, `triage`, all three investigation branches, `rca`, `verification`,
+and `action_planning` are real agents that each persist an `AgentExecution` row per
+call. If Postgres is unreachable or `incident_id` doesn't reference a real `Incident`
+row, each real node degrades gracefully instead of crashing (`triage_error`/
+`BranchResult(status=FAILED)`/`rca_error`/`verification_error`/
+`action_planning_error` respectively — see `docs/ARCHITECTURE.md` §3) — but a
+*meaningful* run needs a real `Incident` row first (see below).
 
 Run all the graph tests (Postgres required):
 
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py tests/test_graph_triage_integration.py tests/test_graph_rca_integration.py tests/test_graph_verification_integration.py -v
+pytest tests/test_graph_construction.py tests/test_graph_execution.py tests/test_graph_investigation.py tests/test_graph_disagreement_loop.py tests/test_graph_failure_handling.py tests/test_graph_checkpointing.py tests/test_graph_triage_integration.py tests/test_graph_rca_integration.py tests/test_graph_verification_integration.py tests/test_graph_action_planning_integration.py -v
 ```
 
 Manually run the graph against a real incident and inspect the result. Use
@@ -409,17 +416,18 @@ data for) to see real evidence retrieved rather than empty branches:
 ```powershell
 .venv\Scripts\Activate.ps1
 cd backend
-python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'candidate-search-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'candidate-search-service'})); print(r.status); print(r.incident_context); [print(b, getattr(r, f'{b}_result').finding, len(getattr(r, f'{b}_result').evidence_ids)) for b in ('logs','metrics','deployment')]; print('hypotheses:', [(h.description, h.confidence, len(h.supporting_evidence_ids)) for h in r.hypotheses]); vr = r.verification_result; print('verification:', vr.status if vr else None, vr.confirmed if vr else None, len(vr.observation_ids) if vr else 0); print(r.final_report.summary)"
+python -c "import uuid; from app.db.session import SessionLocal; from app.repositories.incident_repository import IncidentRepository; from app.graph import run_incident_workflow, IncidentState; s = SessionLocal(); i = IncidentRepository(s).create(title='manual test', raw_trigger={'service': 'candidate-search-service'}); s.commit(); r = run_incident_workflow(IncidentState(incident_id=i.id, raw_trigger={'service': 'candidate-search-service'})); print(r.status); print(r.incident_context); [print(b, getattr(r, f'{b}_result').finding, len(getattr(r, f'{b}_result').evidence_ids)) for b in ('logs','metrics','deployment')]; print('hypotheses:', [(h.description, h.confidence, len(h.supporting_evidence_ids)) for h in r.hypotheses]); vr = r.verification_result; print('verification:', vr.status if vr else None, vr.confirmed if vr else None, len(vr.observation_ids) if vr else 0); [print('action:', a.action, a.risk_level, a.requires_human_approval, a.confidence) for a in r.recommended_actions]; print(r.final_report.summary)"
 ```
 
 Force specific routing paths via the test-only control fields on `IncidentState`
 (`app/graph/state.py` — real agents will never read these, they exist only because no
-real action-planning agent produces real risk/remediation decisions yet; `rca` and
-`verification` both always run for real even under
+real human-approval agent produces real approval decisions yet; `rca`, `verification`,
+and `action_planning` all always run for real even under
 `force_low_confidence_until_iteration` -- only the *routing* confidence/behavior is
 overridden afterward (verification is skipped entirely only when `state.disagreement`
-is still `True` at the point the gate routes to it -- see `app.graph.nodes.make_rca_node`
-/ `make_verification_node`):
+is still `True` at the point the gate routes to it, and action_planning only calls the
+LLM when verification actually `CONFIRMED` a hypothesis -- see
+`app.graph.nodes.make_rca_node` / `make_verification_node` / `make_action_planning_node`):
 
 ```python
 IncidentState(incident_id=..., raw_trigger={...}, force_branch_failures=["deployment"])
@@ -493,6 +501,26 @@ for the LLM boundary only):
 .venv\Scripts\Activate.ps1
 cd backend
 pytest tests/test_verification_agent.py tests/test_graph_verification_integration.py -v
+```
+
+### Action Planner (`app/agents/action_planner.py`, Milestone 11)
+
+See `docs/ARCHITECTURE.md` §3 "Action Planner" for the full design and
+`docs/DECISIONS.md` ADR-026 for why this agent uses `LLMProvider` (a documented
+exception to CLAUDE.md §4's "deterministic service" default) and why
+`recommended_actions` gained four new columns. In short: the LLM is only ever called
+when verification `CONFIRMED` a hypothesis; every other case (REJECTED,
+INCONCLUSIVE, or no viable hypothesis at all) escalates deterministically with zero
+LLM calls, and `requires_human_approval`/the persisted `confidence` ceiling are both
+computed by application code, never taken from the model.
+
+Run just the Action Planner unit tests (real Postgres, `MockProvider` for the LLM
+boundary only):
+
+```powershell
+.venv\Scripts\Activate.ps1
+cd backend
+pytest tests/test_action_planner.py tests/test_graph_action_planning_integration.py -v
 ```
 
 ---
@@ -570,3 +598,17 @@ Node 18.18+ is required by Next.js 14; this environment has Node 24, which works
   (`docs/DECISIONS.md` ADR-025, no schema changes made this milestone), not an
   oversight — flagging here so a future reviewer doesn't "fix" it without reading the
   ADR first.
+- Live Gemini smoke test not run for the Action Planner (Milestone 11) — no
+  `GEMINI_API_KEY` in this environment; same documented limitation as Milestones
+  4/6/7/8/10, and the Action Planner uses the exact same `LLMProvider.generate_structured`
+  code path triage's existing `@pytest.mark.integration` test already exercises live.
+- The Action Planner is now LLM-backed, a documented exception to CLAUDE.md §4's
+  default ("deterministic service... unless a specific, documented reason emerges to
+  change that") — see `docs/DECISIONS.md` ADR-026 for the explicit instruction that
+  triggered it. Not an oversight or scope creep; flagging here so a future reviewer
+  has the pointer to the recorded reasoning.
+- `AgentName.ACTION_PLANNING` was added to the Postgres `agent_name` enum via
+  `ALTER TYPE ... ADD VALUE` (migration `defa7817b599`), which Postgres cannot
+  reverse without recreating the whole enum type — that migration's `downgrade()`
+  intentionally leaves the value in place rather than faking reversibility (see the
+  migration's own docstring and ADR-026).

@@ -141,6 +141,10 @@ def test_incident_action_approval_and_report_chain(db_session: Session) -> None:
         description="Roll back config change to previous known-good version",
         risk_level=RiskLevel.MEDIUM,
         rationale="Config diff directly precedes error spike onset",
+        expected_impact="Error rate returns to baseline within one deploy cycle",
+        rollback_plan="Redeploy the previous known-good config version",
+        requires_human_approval=True,
+        confidence=0.7,
     )
     approval = actions.add_approval(
         action_id=action.id, approver="oncall-engineer", decision=ApprovalDecision.APPROVED

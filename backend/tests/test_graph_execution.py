@@ -64,7 +64,10 @@ def test_final_state_shape_on_the_agreement_path(
     assert result.verification_result.confirmed is True
     assert result.verification_result.unresolved is False
     assert len(result.recommended_actions) == 1
-    assert result.approval_status is ApprovalStatus.APPROVED
+    # No decision was supplied (state.approval_decision_request is None) --
+    # the real human_approval node (Milestone 12) never auto-approves.
+    assert result.approval_status is ApprovalStatus.PENDING
+    assert result.approval_error is None
     assert result.final_report is not None
     assert str(result.incident_id) in result.final_report.summary
     # 1 triage + 3 investigation branches + 1 rca + 1 verification + 1 action

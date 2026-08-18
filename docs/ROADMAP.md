@@ -400,12 +400,50 @@ MVP = Phase 0 + Phase 1 milestones below.
   exercises.
 
 ### Milestone 12: Human approval workflow
-- **Status:** NOT_STARTED
-- **Objective:** API + state machine gating any action above `SAFE` risk on an explicit
-  `Approval` record.
+- **Status:** COMPLETE
+- **Objective:** ~~API~~ + state machine gating any action above `SAFE` risk on an
+  explicit `Approval` record. **Revised at implementation time** (explicit instruction):
+  no HTTP API, auth, or frontend this milestone — the human's decision is a typed
+  application-level input (`ApprovalDecisionRequest`) set directly on `IncidentState`;
+  an API/UI surface for it is Phase 2 work (Milestones 15–16).
 - **Dependencies:** Milestone 11.
-- **Acceptance criteria:** an unapproved risky action cannot transition to "executed";
+- **Acceptance criteria:** an unapproved action never transitions to "executed";
   approval/rejection is persisted with actor and timestamp.
+- **Verified 2026-08-18:** `app/services/approval_service.py` replaces only the
+  `human_approval` stub — a deterministic service, zero LLM calls, deliberately not an
+  agent (see docs/DECISIONS.md ADR-027 for why it lives in a new `app/services/`
+  package rather than `app/agents/`). `submit_approval_decision` never auto-approves:
+  with no `ApprovalDecisionRequest` supplied, the result is `pending`, not APPROVED
+  (`test_no_decision_supplied_produces_pending_not_auto_approval`,
+  `test_high_risk_action_requires_an_explicit_decision`) — the previous stub's
+  automatic-approval behavior is gone, confirmed by updating the two pre-existing
+  graph-level tests that asserted it. Eligibility is enforced deterministically before
+  any decision can be recorded: no recommended action
+  (`test_missing_recommended_action_cannot_be_approved`), the action belonging to
+  another incident (`test_action_belonging_to_another_incident_is_rejected`), missing
+  verification (`test_missing_verification_cannot_be_approved`), and REJECTED/
+  INCONCLUSIVE verification (`test_rejected_verification_cannot_be_approved`,
+  `test_inconclusive_verification_cannot_be_approved`, plus a graph-level escalation-
+  path test) all produce a clear `error` and persist nothing. Idempotency is
+  application-enforced, immutable, and DB-uniqueness-free by design (ADR-027): a
+  duplicate call returns the existing decision unchanged
+  (`test_duplicate_approval_call_returns_the_existing_decision`), and a conflicting
+  second decision never overwrites the first
+  (`test_conflicting_second_decision_does_not_overwrite_the_first`) — both confirmed to
+  leave exactly one persisted row. A repository failure propagates rather than being
+  swallowed into a fake successful approval
+  (`test_repository_failure_raises_and_persists_nothing`, plus the graph node's own
+  outer safety net sets `approval_error`, never `approval_status=APPROVED`, on any
+  caught exception). `Approval` gained one nullable column, `rejection_reason`
+  (migration `e39461b36ee7`, no new tables, `upgrade → downgrade → upgrade` cycle
+  verified clean). 22 new tests (17 service-level in `test_approval_service.py` + 5
+  graph-level in `test_graph_human_approval_integration.py`, plus 2 pre-existing
+  graph-level assertions updated from the old auto-approve stub to the new real
+  PENDING-by-default behavior) — full backend suite (Milestones 2–12): **213 passed, 1
+  skipped, 0 failed**, run 3× for repeatability with zero residual DB rows. No LLM
+  provider is imported or used anywhere in the approval-specific test files — confirmed
+  both structurally (`submit_approval_decision` takes no `llm`/`llm_provider`
+  parameter) and by inspection.
 
 ### Milestone 13: Incident report generation
 - **Status:** NOT_STARTED

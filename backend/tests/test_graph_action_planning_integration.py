@@ -37,7 +37,10 @@ def test_graph_produces_a_persisted_action_traceable_to_db_rows_on_the_agreement
     action = result.recommended_actions[0]
     assert action.risk_level is RiskLevel.LOW
     assert action.requires_human_approval is True
-    assert result.approval_status is ApprovalStatus.APPROVED  # human_approval stub unchanged
+    # No decision was supplied (state.approval_decision_request is None) --
+    # the real human_approval node (Milestone 12) never auto-approves.
+    assert result.approval_status is ApprovalStatus.PENDING
+    assert result.approval_error is None
 
     with SessionLocal() as session:
         agent_executions = AgentExecutionRepository(session)

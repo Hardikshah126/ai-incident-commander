@@ -51,9 +51,19 @@ class ActionRepository:
         return list(self._session.execute(stmt).scalars().all())
 
     def add_approval(
-        self, *, action_id: uuid.UUID, approver: str, decision: ApprovalDecision
+        self,
+        *,
+        action_id: uuid.UUID,
+        approver: str,
+        decision: ApprovalDecision,
+        rejection_reason: str | None = None,
     ) -> Approval:
-        approval = Approval(action_id=action_id, approver=approver, decision=decision)
+        approval = Approval(
+            action_id=action_id,
+            approver=approver,
+            decision=decision,
+            rejection_reason=rejection_reason,
+        )
         self._session.add(approval)
         self._session.flush()
         return approval

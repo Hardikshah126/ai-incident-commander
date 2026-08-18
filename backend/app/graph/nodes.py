@@ -5,16 +5,18 @@
 `verification` (Milestone 10), and `action_planning` (Milestone 11) are
 real, LLM-backed nodes; see app.agents.triage / app.agents.logs_investigation /
 app.agents.metrics_investigation / app.agents.deployment_investigation /
-app.agents.rca / app.agents.verification / app.agents.action_planner. Every
-node from `human_approval` onward remains a deterministic stub: no LLM
-calls, no database access, a pure function of `IncidentState` that returns
-a predictable partial update. Real agent reasoning (Milestone 12+) will
-replace these bodies one at a time without changing the graph shape or
-state contract. `disagreement_gate`/`route_after_disagreement_gate` are
-also deterministic stubs, but permanently so -- they are the bounded
-proceed-vs-loop-back gate itself (docs/DECISIONS.md ADR-020), not a
-stand-in for a future real agent (see docs/ROADMAP.md Milestone 9's
-verification note).
+app.agents.rca / app.agents.verification / app.agents.action_planner.
+`human_approval` (Milestone 12) is also real, but deliberately makes no LLM
+call at all -- see app.services.approval_service's module docstring for why
+it's a deterministic service rather than an agent. Only `final_report`
+remains a deterministic stub: no LLM calls, no database access, a pure
+function of `IncidentState` that returns a predictable partial update. Real
+report generation (a future milestone) will replace its body without
+changing the graph shape or state contract. `disagreement_gate`/
+`route_after_disagreement_gate` are also deterministic stubs, but
+permanently so -- they are the bounded proceed-vs-loop-back gate itself
+(docs/DECISIONS.md ADR-020), not a stand-in for a future real agent (see
+docs/ROADMAP.md Milestone 9's verification note).
 """
 
 import uuid
@@ -45,6 +47,7 @@ from app.repositories.agent_execution_repository import AgentExecutionRepository
 from app.repositories.evidence_repository import EvidenceRepository
 from app.repositories.finding_repository import FindingRepository
 from app.repositories.hypothesis_repository import HypothesisRepository
+from app.services.approval_service import submit_approval_decision
 from app.spe.base import ScenarioEnvironment
 
 # Tunable constants for the deterministic stub decisions below. Real
@@ -496,12 +499,75 @@ def make_action_planning_node(
     return action_planning_node
 
 
-def human_approval_node(state: IncidentState) -> dict:
-    # Deterministic auto-approval stub -- the real human-in-the-loop gate
-    # (persisted Approval records, an actual pause for external input) is
-    # Milestone 12. This milestone only proves the node exists in the
-    # right place in the graph.
-    return {"status": WorkflowStatus.REPORTING, "approval_status": ApprovalStatus.APPROVED}
+def make_human_approval_node(session_factory: Callable[[], Session]) -> Callable[[IncidentState], dict]:
+    """Factory, not a plain function -- same reasoning as every other real
+    node: the real Human Approval service needs a DB session. No
+    `LLMProvider` at all -- see app.services.approval_service's module
+    docstring for why this is a deterministic service, not an agent.
+
+    `state.recommended_actions[-1]` is "the action currently awaiting a
+    decision" -- the topology never loops back through `action_planning`
+    after it runs once, so there is always exactly zero or one entries by
+    the time this node runs. `state.approval_decision_request` is the only
+    way a real decision reaches this node (there is no UI/API yet) --
+    `None` always means "no decision yet", never an implicit approval.
+    """
+
+    def human_approval_node(state: IncidentState) -> dict:
+        recommended_action_id = (
+            state.recommended_actions[-1].action_id if state.recommended_actions else None
+        )
+
+        with session_factory() as session:
+            actions_repo = ActionRepository(session)
+            try:
+                outcome = submit_approval_decision(
+                    incident_id=state.incident_id,
+                    recommended_action_id=recommended_action_id,
+                    verification_result=state.verification_result,
+                    decision_request=state.approval_decision_request,
+                    actions=actions_repo,
+                )
+            except Exception as exc:
+                # Broad on purpose -- same documented outer safety net as
+                # every other real node: a persistence failure while
+                # recording a decision must never be mistaken for a
+                # successful approval (see submit_approval_decision's
+                # docstring).
+                try:
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                return {
+                    "status": WorkflowStatus.REPORTING,
+                    "approval_status": ApprovalStatus.PENDING,
+                    "approval_error": f"human_approval: {exc}",
+                }
+            session.commit()
+
+        if outcome.error is not None:
+            return {
+                "status": WorkflowStatus.REPORTING,
+                "approval_status": ApprovalStatus.PENDING,
+                "approval_error": outcome.error,
+            }
+        if outcome.pending:
+            return {
+                "status": WorkflowStatus.REPORTING,
+                "approval_status": ApprovalStatus.PENDING,
+                "approval_error": None,
+            }
+
+        return {
+            "status": WorkflowStatus.REPORTING,
+            "approval_status": ApprovalStatus(outcome.decision.value),
+            "approval_id": outcome.approval_id,
+            "approval_timestamp": outcome.decided_at,
+            "rejection_reason": outcome.rejection_reason,
+            "approval_error": None,
+        }
+
+    return human_approval_node
 
 
 def final_report_node(state: IncidentState) -> dict:

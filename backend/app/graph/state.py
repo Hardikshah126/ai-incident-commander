@@ -8,24 +8,29 @@ This is workflow-execution state, not a copy of the persistence schema
 `RecommendedActionResult`) now hold real agent output, each backed by real
 persisted rows (`AgentExecution`, `ToolCall`, `Evidence`, `Finding`,
 `Hypothesis`, `HypothesisEvidenceLink`, `VerificationResult`,
-`VerificationResultEvidenceLink`, `RecommendedAction` --
+`VerificationResultEvidenceLink`, `RecommendedAction`, `Approval` --
 backend/app/db/models.py) referenced by id (`agent_execution_ids`,
 `BranchResult.finding_id`, `BranchResult.evidence_ids`,
 `RCAHypothesis.hypothesis_id`,
 `RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`,
 `VerificationResult.hypothesis_id`,
 `VerificationResult.supporting_evidence_ids`/`contradicting_evidence_ids`/
-`observation_ids`, `RecommendedActionResult.action_id`). `Report` below is
-still a *Stub stand-in because Human-Approval/Final-Report don't have real
-agents yet (Milestone 12+ will replace them the same way) -- see
-docs/DECISIONS.md ADR-020. Stub field names are deliberately different from
-the DB columns they'll eventually be replaced by (`summary` not
-`finding_text`, ...) so this is never mistaken for the real schema.
+`observation_ids`, `RecommendedActionResult.action_id`, `approval_id`).
+`approval_status`/`approval_id`/`approval_timestamp`/`rejection_reason`
+(Milestone 12, `app.services.approval_service`) now hold a real, persisted
+human decision -- see that module's docstring for why it is a deterministic
+*service*, not an agent. `ReportStub` below is still a stub stand-in
+because Final-Report doesn't have a real agent yet (a future milestone will
+replace it the same way) -- see docs/DECISIONS.md ADR-020. Its field names
+are deliberately different from the DB columns it will eventually be
+replaced by (`summary` not `finding_text`, ...) so this is never mistaken
+for the real schema.
 """
 
 import enum
 import operator
 import uuid
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -35,6 +40,7 @@ from app.agents.finding import Finding
 from app.agents.rca import RCAHypothesis
 from app.agents.triage import TriageResult
 from app.agents.verification import VerificationResult
+from app.services.approval_service import ApprovalDecisionRequest
 
 
 class WorkflowStatus(str, enum.Enum):
@@ -114,6 +120,16 @@ class IncidentState(BaseModel):
     # make_action_planning_node) -- that is a real, successful escalation
     # decision, not a failure.
     action_planning_error: str | None = None
+    # Set whenever no decision could be recorded -- either the service
+    # determined the action is not eligible for approval yet (missing
+    # action, action from another incident, verification did not confirm a
+    # hypothesis) or the service itself failed (repository/persistence
+    # failure; see app.services.approval_service.submit_approval_decision's
+    # docstring). Never set merely because no decision has been *submitted*
+    # yet -- that is the ordinary `approval_status == PENDING` case, not an
+    # error. Same reasoning and pattern as
+    # `triage_error`/`rca_error`/`verification_error`/`action_planning_error`.
+    approval_error: str | None = None
 
     # --- workflow status ---
     status: WorkflowStatus = WorkflowStatus.TRIAGE
@@ -152,7 +168,18 @@ class IncidentState(BaseModel):
     # --- verification / action / approval / report ---
     verification_result: VerificationResult | None = None
     recommended_actions: list[RecommendedActionResult] = Field(default_factory=list)
+    # The human's decision, if any has been supplied -- set explicitly
+    # before/at graph invocation (there is no UI/API yet to set it
+    # mid-run). None is "no decision yet", never an implicit approval --
+    # see app.services.approval_service.ApprovalDecisionRequest.
+    approval_decision_request: ApprovalDecisionRequest | None = None
+    # Real, persisted-decision-backed fields (Milestone 12) -- previously
+    # always auto-set to APPROVED by the human_approval stub; now driven by
+    # app.services.approval_service.submit_approval_decision's real result.
     approval_status: ApprovalStatus = ApprovalStatus.PENDING
+    approval_id: uuid.UUID | None = None
+    approval_timestamp: datetime | None = None
+    rejection_reason: str | None = None
     final_report: ReportStub | None = None
 
     # --- test-only deterministic controls ---

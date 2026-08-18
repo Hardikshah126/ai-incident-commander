@@ -16,6 +16,7 @@ from app.agents import triage as _triage
 from app.agents import verification as _verification
 from app.db import models as _db_models
 from app.graph import state as _state
+from app.services import approval_service as _approval_service
 
 # Every custom type that can appear in IncidentState -- explicit, not
 # `allowed_msgpack_modules=True` (which still warns "this will be blocked
@@ -40,12 +41,15 @@ _ALLOWED_STATE_TYPES = (
     | {(_rca.__name__, name) for name in ("RCAHypothesis",)}
     | {(_verification.__name__, name) for name in ("VerificationResult", "VerificationStatus")}
     | {(_action_planner.__name__, name) for name in ("RecommendedActionResult",)}
-    # RiskLevel is reused directly from app.db.models (no domain-level
-    # duplicate needed -- unlike VerificationOutcome, it maps 1:1 with no
-    # lossy conversion, see docs/DECISIONS.md ADR-026) and is embedded
-    # directly in RecommendedActionResult, so it needs its own entry here
-    # too, keyed by its real module rather than the agent module that uses it.
-    | {(_db_models.__name__, "RiskLevel")}
+    | {(_approval_service.__name__, name) for name in ("ApprovalDecisionRequest",)}
+    # RiskLevel/ApprovalDecision are reused directly from app.db.models (no
+    # domain-level duplicate needed -- unlike VerificationOutcome, they map
+    # 1:1 with no lossy conversion, see docs/DECISIONS.md ADR-026/ADR-027)
+    # and are embedded directly in RecommendedActionResult/
+    # ApprovalDecisionRequest, so they need their own entries here too,
+    # keyed by their real module rather than the agent/service module that
+    # uses them.
+    | {(_db_models.__name__, name) for name in ("RiskLevel", "ApprovalDecision")}
 )
 
 

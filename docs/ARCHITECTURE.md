@@ -1,16 +1,18 @@
 # ARCHITECTURE.md — AI Incident Commander
 
 **Status: partially implemented.** §5 (persistence model, Milestone 2, extended
-Milestone 11 -- see below), §8 (Simulated Production Environment, Milestone 3), §6
-(LLM provider abstraction, Milestone 4), §3 (agent graph, Milestone 5 skeleton — 7 of
-12 nodes now real: `triage` since Milestone 6, the 3 investigation branches since
-Milestone 7, `rca` since Milestone 8, `verification` since Milestone 10,
-`action_planning` since Milestone 11), the Tools boundary (§3, Milestone 7), and all
-7 rows of §4 (Milestone 6–11) are implemented — see `docs/ROADMAP.md` for what's built
-vs. still target-only. What remains target-only is now entirely Phase 1's
-non-agent milestones (Milestone 12's human-approval workflow, Milestone 13's report
-generation) and Phase 2+. Update this file only when the actual architecture changes,
-per the Session End Protocol in `CLAUDE.md`.
+Milestone 11 and Milestone 12 -- see below), §8 (Simulated Production Environment,
+Milestone 3), §6 (LLM provider abstraction, Milestone 4), §3 (agent graph, Milestone 5
+skeleton — 8 of 12 nodes now real: `triage` since Milestone 6, the 3 investigation
+branches since Milestone 7, `rca` since Milestone 8, `verification` since Milestone 10,
+`action_planning` since Milestone 11, `human_approval` since Milestone 12), the Tools
+boundary (§3, Milestone 7), and all 7 rows of §4 (Milestone 6–11) are implemented — see
+`docs/ROADMAP.md` for what's built vs. still target-only. `human_approval` (Milestone
+12, `app/services/approval_service.py`) is real but deliberately not an agent — a
+deterministic service with zero LLM calls, not one of §4's rows (see that module's
+docstring). What remains target-only is now entirely Milestone 13's report generation
+and Phase 2+. Update this file only when the actual architecture changes, per the
+Session End Protocol in `CLAUDE.md`.
 
 ---
 
@@ -176,33 +178,42 @@ already satisfy them without modification, see `docs/ROADMAP.md` Milestone 9),
 `prepare_reinvestigation` (increments the iteration counter and re-triggers the 3
 investigation nodes — the "route back to investigation agents" arrow in the diagram),
 `verification` (**real** — `app.agents.verification`, Milestone 10), `action_planning`
-(**real** — `app.agents.action_planner`, Milestone 11; every node from
-`human_approval` onward is still a Milestone 5 stub), `human_approval`, `final_report`.
+(**real** — `app.agents.action_planner`, Milestone 11), `human_approval` (**real** —
+`app.services.approval_service`, Milestone 12; deliberately not an agent — zero LLM
+calls, see that module's docstring), `final_report` (still a Milestone 5 stub).
 
 **State** (`IncidentState`, `app/graph/state.py`) is workflow-execution state, not a
 copy of the §5 persistence schema — see `docs/DECISIONS.md` ADR-020. `incident_context`
 (`TriageResult`, Milestone 6), `findings`/`*_result.finding` (`Finding`, Milestone 7),
 `hypotheses` (`RCAHypothesis`, Milestone 8), `verification_result`
-(`VerificationResult`, Milestone 10), and `recommended_actions`
-(`RecommendedActionResult`, Milestone 11) now hold real agent output backed by real
-persisted rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
+(`VerificationResult`, Milestone 10), `recommended_actions`
+(`RecommendedActionResult`, Milestone 11), and `approval_status`/`approval_id`/
+`approval_timestamp`/`rejection_reason` (Milestone 12) now hold real output backed by
+real persisted rows, referenced by id (`agent_execution_ids`, `BranchResult.finding_id`,
 `BranchResult.evidence_ids`, `RCAHypothesis.hypothesis_id`,
 `RCAHypothesis.supporting_evidence_ids`/`contradicting_evidence_ids`,
 `VerificationResult.hypothesis_id`,
 `VerificationResult.supporting_evidence_ids`/`contradicting_evidence_ids`/
-`observation_ids`, `RecommendedActionResult.action_id`). `Report` remains a stand-in
-until Milestone 12+ makes Human-Approval real, deliberately field-named differently
-from its DB counterparts (`summary` not `finding_text`, ...) so it's never mistaken
-for the real schema. `agent_execution_ids` is the one field with a reducer
+`observation_ids`, `RecommendedActionResult.action_id`, `approval_id`).
+`approval_decision_request` (`ApprovalDecisionRequest`,
+`app.services.approval_service`) is the human's input — there is no UI/API yet, so it
+is set explicitly on `IncidentState` before/at graph invocation; `None` always means
+"no decision yet," never an implicit approval. `ReportStub` remains a stand-in until a
+future milestone makes Final-Report real, deliberately field-named differently from
+its DB counterparts (`summary` not `finding_text`, ...) so it's never mistaken for the
+real schema. `agent_execution_ids` is the one field with a reducer
 (`Annotated[list[UUID], operator.add]`) — it's the only field genuinely written by
 multiple parallel nodes in the same superstep; every other list field is written by
 exactly one node, so no other reducers are needed. `triage_error`/`rca_error`/
-`verification_error`/`action_planning_error` are a matched set — each real node that
-can degrade gracefully instead of crashing the graph gets its own dedicated error
-field, deliberately separate from `errors` (owned entirely by
+`verification_error`/`action_planning_error`/`approval_error` are a matched set — each
+real node that can degrade gracefully instead of crashing the graph gets its own
+dedicated error field, deliberately separate from `errors` (owned entirely by
 `evidence_aggregation_node`, overwritten every pass), so a triage, RCA, verification,
-or action-planning failure is never silently clobbered by a later aggregation pass in
-the reinvestigation loop.
+action-planning, or approval failure is never silently clobbered by a later aggregation
+pass in the reinvestigation loop. `approval_error` is also set when the action isn't
+*eligible* for approval yet (missing action, wrong incident, non-confirmed
+verification) — see `app.services.approval_service.submit_approval_decision`'s
+docstring — not only on an outright service failure.
 
 **Bounded disagreement loop:** `disagreement_gate` is deterministic — disagreement is
 declared unless both `len(findings) >= MIN_FINDINGS_FOR_AGREEMENT` (3) and
@@ -618,7 +629,10 @@ columns have a `0 <= x <= 1` check constraint.
   expected_impact, rollback_plan, requires_human_approval, confidence (0-1 checked,
   Milestone 11/ADR-026 — the initial schema had no room for the last four columns),
   created_at
-- `approvals` — action_id (FK), approver, decision, decided_at
+- `approvals` — action_id (FK), approver, decision, rejection_reason (nullable —
+  Milestone 12/ADR-027, only meaningful on a REJECTED decision), decided_at. No unique
+  constraint on action_id — one-decision-per-action is enforced by
+  `app.services.approval_service`, not the schema (ADR-027).
 - `incident_reports` — incident_id (FK, unique — one report per incident), narrative,
   structured_summary (JSONB), generated_at
 - `runbook_chunks` — content, embedding (`pgvector`, 384 dimensions — see

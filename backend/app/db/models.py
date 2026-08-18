@@ -389,6 +389,10 @@ class Approval(Base):
     decision: Mapped[ApprovalDecision] = mapped_column(
         SAEnum(ApprovalDecision, name="approval_decision"), nullable=False
     )
+    # Added Milestone 12 (Human Approval Workflow) -- see docs/DECISIONS.md
+    # ADR-027. Only meaningful when decision is REJECTED; nullable because an
+    # APPROVED decision has no reason to record.
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -2309,3 +2309,159 @@ real API surface (the backend has only exposed `GET /health` since Milestone 1),
 it should be scoped carefully against `docs/ARCHITECTURE.md`'s existing (currently
 target-only) API boundary before assuming how much new infrastructure it actually
 requires. Do not start Milestone 12, or any other milestone, unprompted.
+
+---
+
+## Session 13
+
+**Date:** 2026-08-18
+
+### Objective
+Two explicit user requests, handled in order: (1) write a production-quality GitHub
+`README.md`, grounded only in verified repository state, as prep for Milestone 13;
+(2) begin and complete **Milestone 12: Human approval workflow**, per detailed task
+instructions that explicitly scoped it down from the original "API + state machine"
+objective to a deterministic, zero-LLM-call approval *service* with no HTTP/UI surface.
+
+### Completed
+**README:** Wrote `README.md` at the repo root after inspecting `CLAUDE.md`,
+`docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/DECISIONS.md`, `docs/DEVELOPMENT.md`,
+`backend/app/`, `backend/tests/`, `docker-compose.yml`, and `.env.example`. Covers key
+features, an architecture Mermaid diagram distinguishing LLM/deterministic/stub
+components, a 10-stage lifecycle walkthrough, the real N+1 example scenario, a
+per-agent responsibility table, the evidence/safety architecture, the persistence
+model (honest about pgvector/Redis being provisioned but unused), the tech stack,
+project structure, verified Windows/PowerShell setup commands, environment variables,
+testing (exact counts, no fabricated coverage), safety/design principles, summarized
+ADRs, honest limitations (Human-Approval/Final-Report were still stubs at write time),
+a roadmap of only genuinely future work, and resume-relevant metrics limited to what
+was actually measured. No application code touched; not committed.
+
+**Milestone 12:** `app/services/approval_service.py` (new package, new module) replaces
+the `human_approval` stub with a deterministic service (`submit_approval_decision`) --
+zero LLM calls, not part of CLAUDE.md §4's agent roster (see ADR-027 for why it lives
+outside `app/agents/`). It loads the `RecommendedAction` via the existing
+`ActionRepository`, verifies incident ownership, short-circuits to an already-persisted
+decision if one exists (immutable idempotency, no DB uniqueness constraint added --
+enforced in application code, per ADR-027), verifies verification actually `CONFIRMED`
+a hypothesis, and only then persists a new `Approval` from an explicit
+`ApprovalDecisionRequest` -- never auto-approving. `Approval` gained one nullable
+column, `rejection_reason` (migration `e39461b36ee7`; no new tables; `upgrade ->
+downgrade -> upgrade` verified clean). `app.graph.nodes.make_human_approval_node`
+follows the same factory-closes-over-a-session-factory shape as every other real node
+(no `LLMProvider` needed here) and is the outer safety net for persistence failures --
+a caught exception sets `approval_error`, never `approval_status=APPROVED`.
+`IncidentState` gained `approval_decision_request` (the human's typed input, `None`
+until explicitly supplied -- there is no UI/API yet), `approval_id`,
+`approval_timestamp`, `rejection_reason`, and `approval_error`; `approval_status`
+(pre-existing) is now driven by the real decision instead of an auto-APPROVED stub
+value. `checkpoint.py`'s allowlist updated for `ApprovalDecisionRequest` and
+`app.db.models.ApprovalDecision`. Two pre-existing graph-level tests
+(`test_graph_execution.py`, `test_graph_action_planning_integration.py`) that asserted
+the old stub's automatic-approval behavior were updated to assert the new, correct
+default (`PENDING`, not `APPROVED`, when no decision is supplied). 22 new tests: 17
+service-level (`test_approval_service.py` -- valid approve/reject, missing action,
+missing/non-confirmed verification, no-decision-supplied stays pending (including a
+dedicated HIGH-risk case), wrong-incident action, invalid decision value, duplicate/
+conflicting decisions handled safely, repository failure raises and persists nothing,
+no execution concept, no LLM provider in the function signature) and 5 graph-level
+(`test_graph_human_approval_integration.py` -- reaches the real node and stays
+pending, records APPROVED, records REJECTED with a reason, the escalation path cannot
+be approved even with a decision supplied, a missing recommended action leaves
+`approval_error` set rather than crashing).
+
+### Files changed
+- `README.md` (new, from the interrupting task above)
+- `backend/app/db/models.py` (`Approval.rejection_reason` column added)
+- `backend/alembic/versions/e39461b36ee7_add_approval_rejection_reason.py` (new)
+- `backend/app/repositories/action_repository.py` (`add_approval` accepts
+  `rejection_reason`)
+- `backend/app/services/__init__.py`, `backend/app/services/approval_service.py` (new
+  package and module)
+- `backend/app/graph/state.py` (`approval_decision_request`, `approval_id`,
+  `approval_timestamp`, `rejection_reason`, `approval_error` fields added; module
+  docstring updated)
+- `backend/app/graph/nodes.py` (stub `human_approval_node` removed;
+  `make_human_approval_node` factory added; module docstring updated)
+- `backend/app/graph/graph.py` (wires `make_human_approval_node`; docstring updated)
+- `backend/app/graph/checkpoint.py` (allowlist updated for `ApprovalDecisionRequest`
+  and `app.db.models.ApprovalDecision`)
+- `backend/tests/test_approval_service.py`,
+  `test_graph_human_approval_integration.py` (new)
+- `backend/tests/test_graph_execution.py`, `test_graph_action_planning_integration.py`
+  (stale auto-approve assertions updated to the new PENDING-by-default behavior)
+- `docs/ARCHITECTURE.md` (top status line, §3 node list, `IncidentState` field
+  description, `approvals` table description)
+- `docs/DECISIONS.md` (ADR-027 appended)
+- `docs/ROADMAP.md` (Milestone 12 marked COMPLETE with dated verification note,
+  including the explicit scope revision away from an HTTP API)
+- `docs/SESSION_LOG.md` (this entry)
+- `.env` (local-only, gitignored: `POSTGRES_PORT` corrected 55432 -> 45432 to match
+  the documented Windows-reserved-port workaround; not a code or scope change)
+
+### Tests run
+`pytest -v` from `backend/` (Postgres container running throughout, `POSTGRES_PORT=45432`):
+- New Milestone 12 files alone (`test_approval_service.py` +
+  `test_graph_human_approval_integration.py`): 22 passed, 0 failed.
+- Full suite, run 3 times for repeatability: **213 passed, 1 skipped, 0 failed** each
+  time. Zero residual rows confirmed via direct SQL after each run.
+- Migration cycle (`alembic upgrade head` -> `downgrade -1` -> `upgrade head`): clean,
+  zero drift.
+
+### Test results
+All green. No known-broken code checked in.
+
+### Decisions made
+ADR-027: Human Approval is a deterministic service in a new `app/services/` package
+(not an agent, not in `app/agents/`), `Approval` gained one nullable column
+(`rejection_reason`), and one-decision-per-action idempotency is enforced in
+application code rather than a new database uniqueness constraint. Full context,
+alternatives considered, and consequences in `docs/DECISIONS.md`.
+
+### Problems discovered
+- Postgres wasn't running at session start (no container up); `docker compose up -d
+  postgres` initially failed binding `55432` (Windows-reserved dynamic port range,
+  same root cause documented in earlier sessions) -- fixed by correcting `.env` to the
+  already-established `POSTGRES_PORT=45432` workaround and recreating the container.
+- A stray, empty, previously-created `backend/backend/app/{graph,llm}` directory tree
+  was found during this session (leftover from an earlier session's working-directory
+  mix-up, no real files in it) and removed -- confirmed empty via `find` before
+  deleting, not part of the tracked repository.
+- `ActionRepository.get_action`'s `selectinload`d `.approvals` collection can go stale
+  within a single session/transaction across two calls to the same identity-mapped
+  object (SQLAlchemy doesn't re-populate an already-loaded collection by default) --
+  affected two test assertions only (fixed with `db_session.expire_all()`); does not
+  affect `submit_approval_decision`'s own correctness, since it never re-fetches the
+  action after writing an approval.
+
+### Known issues
+- No HTTP API or UI exists for supplying a real human's decision yet -- the human
+  input is a typed `ApprovalDecisionRequest` set directly on `IncidentState`, matching
+  this milestone's own explicit scope revision (see Decisions made above); a real API
+  surface is Phase 2 work (Milestones 15-16).
+- No DB-level uniqueness constraint on `approvals.action_id` -- one-decision-per-action
+  is enforced only in `app.services.approval_service`, a deliberate choice documented
+  in ADR-027, revisit if the system ever gains concurrent/multi-actor approval access.
+- Carried over, untouched: Next.js `npm audit` items (Session 1), the
+  `finished_at`-before-`started_at` clock-skew cosmetic issue (Session 7),
+  `AgentName.ACTION_PLANNING`'s one-way enum migration (Session 12).
+
+### Current project state
+Milestones 0-12 complete per `docs/ROADMAP.md`. Repo has eight commits as of this
+session's start (see Session 12's entry); this session's README and Milestone 12 work
+are **uncommitted**, per no explicit instruction to commit yet. Triage, Logs/Metrics/
+Deployment Investigation, RCA, Verification, Action Planning, and Human Approval are
+now all real (8 of 12 graph nodes); only Final-Report remains a Milestone 5 stub. No
+RAG, no frontend functionality. The backend still only exposes `GET /health` over
+HTTP -- the graph (including all 8 real nodes) is only reachable from Python
+code/tests, not from any API route.
+
+### Exact next step
+Await explicit user instruction before proceeding: (a) commit the current README and
+Milestone 12 work (review diff, confirm no secrets/generated files staged,
+conventional commit message), and/or (b) begin **Milestone 13: Incident report
+generation** (`docs/ROADMAP.md`, Phase 1) -- LLM-assisted natural-language report
+layered over already-persisted structured state, persisted as the final artifact
+(acceptance criteria: the report answers all ten questions listed in the project
+brief, traceably from persisted data) -- **MVP complete at that point.** Do not start
+Milestone 13, or any other milestone, unprompted.

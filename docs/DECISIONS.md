@@ -600,3 +600,74 @@ if a decision is superseded, record a new ADR that says so and cross-reference i
   build on directly. If a future milestone decides the Action Planner should revert
   to fully deterministic, that is itself a new decision to record, not an implicit
   reversal of this one.
+
+## ADR-027: Human Approval is a deterministic service in its own `app/services/`
+package (not an agent), `Approval` gained one new column, and one-decision-per-action
+is enforced in application code, not the schema
+- **Date:** 2026-08-18 (Milestone 12)
+- **Context:** Milestone 12's task instructions were explicit and repeated: the human
+  approval workflow "must be a deterministic application service" that "makes ZERO LLM
+  calls" -- unlike Milestone 11's Action Planner (ADR-026), there is no documented
+  exception here; CLAUDE.md §4's fixed agent roster (6 agents + the Action Planner
+  exception) was never meant to include a 7th/8th entry for approval, and this
+  milestone's instructions confirm that reading directly. Three concrete design
+  questions followed from that: (1) where should the service's code live, given every
+  existing per-stage module is `app/agents/<name>.py`; (2) does `Approval` need a
+  schema change; (3) how should "an action can only be decided once" be enforced, given
+  `approvals.action_id` has only a non-unique index.
+- **Alternatives considered:**
+  - Put the service in `app/agents/approval.py`, matching every other stage's file
+    location -- rejected: `app/agents/` is reserved for LLM-backed reasoning modules in
+    this codebase (every existing file there calls `LLMProvider`); placing a
+    zero-LLM-call module there would visually contradict CLAUDE.md §4's explicit "this
+    is not one of the 6 agents, and not the Action Planner exception either" framing,
+    for a project whose whole differentiator is disciplined agent-boundary reasoning.
+  - Inline the logic directly in `app.graph.nodes.human_approval_node`, the way
+    `disagreement_gate_node` is inline -- rejected: unlike the gate (a permanent,
+    graph-topology-only decision -- ADR-020), this milestone's own instructions require
+    a separately callable, independently unit-testable function the node merely calls,
+    the same shape every other real node already has (a dedicated module + a thin
+    `make_<x>_node` factory). Inlining it would also violate the instruction that "the
+    graph node must not directly manipulate SQLAlchemy models."
+  - Add a unique constraint on `approvals.action_id` so "one decision per action" is
+    also enforced at the database level -- rejected for this milestone: the existing
+    schema already has only a non-unique index (no prior milestone added uniqueness
+    here), this is a single-operator local demo with no concurrent-approval race to
+    guard against, and the milestone's own instructions frame idempotency as "enforce
+    through application logic and the existing unique constraints" -- conditional on
+    constraints that already exist, which none do here. Application-level idempotency
+    (`submit_approval_decision` checks for an existing `Approval` row before creating
+    one, and returns it unchanged on any later call) is sufficient and adds no schema
+    risk. This can be revisited if the system ever gains concurrent/multi-actor access.
+- **Rationale:** `app/services/approval_service.py` holds `ApprovalDecisionRequest`
+  (the human's input -- decision + optional rejection reason + approver, all bounded/
+  typed, never free-form) and `submit_approval_decision`, which loads the
+  `RecommendedAction` via the existing `ActionRepository`, verifies it belongs to the
+  incident, short-circuits to the existing decision if one is already persisted
+  (immutable -- a second call, whether it repeats or contradicts the first, never
+  creates a second row or overwrites the first), verifies verification actually
+  `CONFIRMED` a hypothesis, and only then requires an explicit `ApprovalDecisionRequest`
+  to persist a new `Approval` -- no decision ever defaults to APPROVED. It never
+  executes the recommended action; no execution tool exists anywhere in this codebase
+  for it to call (CLAUDE.md §5). `Approval` gained one nullable column,
+  `rejection_reason` (migration `e39461b36ee7`) -- genuinely nowhere to live in the
+  existing columns, unlike ADR-025's situation where the existing enum was merely
+  coarser than what was needed. No new tables, no new enum values, no
+  `AgentExecution`/`AgentName` entry for approval (unlike every real agent) --
+  consistent with it not being an agent at all; the persisted `Approval` row alone
+  already answers every auditability question this milestone requires (which incident,
+  which action, what decision, when, why if rejected).
+- **Consequences:** `app/services/` now exists as a second top-level package alongside
+  `app/agents/`, visually encoding "deterministic, no LLM" the way `app/agents/`
+  encodes "LLM-backed" -- a precedent future non-agent workflow steps (if any) should
+  follow rather than each inventing their own placement. `app.graph.nodes.
+  make_human_approval_node` follows the exact same factory-closes-over-infrastructure
+  shape as every other real node, except it only needs a session factory, no
+  `LLMProvider` -- the first real node in this codebase to demonstrate that shape
+  without an LLM dependency. `IncidentState.approval_status` (pre-existing) is real now
+  instead of an auto-APPROVED stub value; `approval_id`/`approval_timestamp`/
+  `rejection_reason`/`approval_error`/`approval_decision_request` are new fields
+  following the codebase's established `<stage>_error` and typed-input-embedded-in-
+  state conventions. If a future milestone adds concurrent/multi-actor approval access,
+  revisiting the "no DB-level uniqueness" choice above is that milestone's own decision
+  to make, not an implicit gap in this one.

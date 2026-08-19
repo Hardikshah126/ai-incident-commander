@@ -130,9 +130,10 @@ design notes behind each edge.
 
 ## How It Works
 
-1. **Incident intake** — a caller supplies a `raw_trigger` payload (currently via
-   Python/tests, e.g. `run_incident_workflow(IncidentState(...))` — see
-   [Limitations](#limitations)) and an `Incident` row is created in Postgres.
+1. **Incident intake** — a caller supplies a `raw_trigger` payload (via Python/tests,
+   e.g. `run_incident_workflow(IncidentState(...))` — see [Frontend](#frontend--ai-incident-war-room);
+   there is still no UI action to *start* a new investigation) and an `Incident` row
+   is created in Postgres.
 2. **Triage** (LLM) — classifies severity and the affected service from the raw
    trigger alone. It never diagnoses a cause — its schema has no root-cause field —
    and it plans which areas to investigate.
@@ -223,14 +224,15 @@ same way a real on-call engineer would:
   action with a risk level, expected impact, and rollback plan for *that action* —
   derived from the confirmed hypothesis, not templated.
 - **Approval:** a real, persisted decision is recorded against that specific action —
-  the recommended action is never executed automatically regardless of the decision;
-  see [Safety / Design Principles](#safety--design-principles).
+  the recommended action is never executed automatically regardless of the decision.
 - **Report:** a real, persisted `IncidentReport` narrative is generated, grounded in
   exactly the facts above — nothing invented, nothing re-derived by the model.
 
-This exact scenario has been run against real Gemini, not just `MockProvider` — see
-[Resume-Relevant Metrics](#resume-relevant-metrics) for the measured result. You can
-run it yourself and inspect real output — see [Getting Started](#getting-started).
+This exact scenario has been run against real Gemini, not just `MockProvider`
+(20,238 prompt / 3,013 completion / 30,800 total tokens, 84.17s end to end — see
+`docs/ROADMAP.md` Milestone 13 for the full measured run). You can run it yourself
+and inspect real output — see [Getting Started](#getting-started), or watch it play
+out visually in [Demo Replay](#frontend--ai-incident-war-room).
 
 ---
 
@@ -364,7 +366,9 @@ directly.
 
 **Backend**
 - Python 3.11
-- FastAPI (currently exposes only `GET /health` — see [Limitations](#limitations))
+- FastAPI — `GET /health` plus a minimal read/approval API for the frontend
+  (`GET /incidents`, `GET /incidents/{id}`, `POST /incidents/{id}/approval`); still no
+  endpoint to *start* a new investigation over HTTP — see [Frontend](#frontend--ai-incident-war-room)
 - Pydantic v2 (structured validation at every agent boundary)
 - SQLAlchemy 2.0 (typed ORM)
 - Alembic (migrations)
@@ -379,19 +383,23 @@ directly.
 - PostgreSQL 16 (`pgvector/pgvector:pg16` image — pgvector extension enabled and
   tested, not yet used by an active feature)
 
+**Frontend**
+- Next.js 14 (App Router) + TypeScript, Tailwind CSS, Framer Motion, lucide-react
+- See [Frontend](#frontend--ai-incident-war-room) for what it actually does
+
 **Infrastructure**
-- Docker Compose (Postgres, backend, frontend skeleton — see
-  [Limitations](#limitations) for what's actually wired up)
+- Docker Compose (Postgres, backend, frontend — see [Frontend](#frontend--ai-incident-war-room)
+  for what's actually wired up)
 
 **Testing**
-- pytest, against a real Postgres container (no database mocking) and the real
-  in-process Simulated Production Environment (no SPE mocking)
+- Backend: pytest, against a real Postgres container (no database mocking) and the
+  real in-process Simulated Production Environment (no SPE mocking)
+- Frontend: `tsc --noEmit`, `next lint`, `next build` — no component/e2e test runner
+  is wired up yet (see [Frontend](#frontend--ai-incident-war-room))
 
-Redis and the Next.js frontend exist in `docker-compose.yml` but are not
-meaningfully used by the current backend implementation — checkpointing is
-LangGraph's in-memory `InMemorySaver`, not Redis, and the frontend is a one-page
-placeholder. They are not listed above as "used" technologies for that reason; see
-[Limitations](#limitations).
+Redis exists in `docker-compose.yml` but is not meaningfully used by the current
+backend implementation — checkpointing is LangGraph's in-memory `InMemorySaver`, not
+Redis. It is not listed above as a "used" technology for that reason.
 
 ---
 
@@ -423,10 +431,16 @@ ai-incident-commander/
 │   │   ├── llm/               # Provider abstraction (Gemini + Mock)
 │   │   ├── db/                 # SQLAlchemy models
 │   │   ├── repositories/       # Data-access layer (one class per aggregate)
-│   │   └── main.py             # FastAPI app (GET /health only)
+│   │   ├── api/                 # Minimal read/approval API for the frontend
+│   │   │   ├── schemas.py
+│   │   │   └── incidents.py
+│   │   └── main.py             # FastAPI app (GET /health + the api/ router)
 │   ├── alembic/versions/       # Four migrations: initial schema + 3 small additive ones
 │   └── tests/                  # 231 tests — see Testing
-├── frontend/                   # Next.js skeleton (Milestone 1 only, no functionality)
+├── frontend/                   # AI Incident War Room — see Frontend below
+│   ├── app/                    # page.tsx (Demo), incidents/ (Live)
+│   ├── components/war-room/    # AgentStation, ApprovalPanel, EvidencePanel, ...
+│   └── lib/{types,demo,api}/   # shared types, Demo Replay engine, backend client
 ├── docker-compose.yml
 ├── .env.example
 ├── CLAUDE.md                   # Permanent engineering rules for this project
@@ -550,9 +564,9 @@ All variables are documented with placeholder values in
 | `REDIS_HOST` / `REDIS_PORT` | Optional | `redis` / `6379` | Provisioned in Compose; not currently read by any backend code path |
 | `LLM_PROVIDER` | Optional | `mock` | `"mock"` or `"gemini"` — see below |
 | `GEMINI_API_KEY` | Only if `LLM_PROVIDER=gemini` | *(blank)* | Free-tier key from https://aistudio.google.com/ |
-| `GEMINI_MODEL` | Optional | `gemini-2.0-flash` | Only read when `LLM_PROVIDER=gemini`. **The tracked default is stale** — Google returns `404` for it as of this writing. `gemini-2.5-flash` is confirmed working (used for the real end-to-end run in [Resume-Relevant Metrics](#resume-relevant-metrics)); override with `$env:GEMINI_MODEL` until a future update changes the tracked default deliberately |
+| `GEMINI_MODEL` | Optional | `gemini-2.0-flash` | Only read when `LLM_PROVIDER=gemini`. **The tracked default is stale** — Google returns `404` for it as of this writing. `gemini-2.5-flash` is confirmed working (used for the real end-to-end run — see `docs/ROADMAP.md` Milestone 13); override with `$env:GEMINI_MODEL` until a future update changes the tracked default deliberately |
 | `BACKEND_PORT` / `FRONTEND_PORT` | Optional | `8000` / `3000` | Docker Compose host port mappings |
-| `NEXT_PUBLIC_API_BASE_URL` | Optional | `http://localhost:8000` | Frontend skeleton only, no functional effect yet |
+| `NEXT_PUBLIC_API_BASE_URL` | Optional | `http://localhost:8000` | The frontend's backend base URL — used by Live mode (`GET /incidents`, approval submission); Demo Replay never calls it |
 
 **`MockProvider` (default):** requires no key and makes no network calls. Both text
 and structured output are derived deterministically from a hash of the prompt — the
@@ -567,10 +581,9 @@ automated test suite reproducible without a live LLM.
 
 ## Testing
 
-**231 automated tests** (230 passed, 1 skipped) as of the last full suite run,
+**231 automated backend tests** (230 passed, 1 skipped) as of the last full suite run,
 against a real Postgres container and the real in-process SPE — nothing is mocked
-except the LLM boundary (`MockProvider`), and even that only by explicit design
-(see [Safety / Design Principles](#safety--design-principles)).
+except the LLM boundary (`MockProvider`), and even that only by explicit design.
 
 | Category | Examples | Count |
 |---|---|---|
@@ -599,12 +612,79 @@ so a redundant per-agent live `pytest` test wasn't added (see
 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) Known Issues for the full reasoning). No
 default `pytest` run requires network access or a real API key. Separately, the full
 12-node graph *has* been run once against real Gemini as a manual check (not a
-`pytest` test) — see [Resume-Relevant Metrics](#resume-relevant-metrics) and
+`pytest` test) — see
 [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md#real-gemini-end-to-end-run-full-12-node-graph)
 for the exact reproduction steps and measured result.
 
 ---
 
+## Frontend — AI Incident War Room
+
+A visualization layer over the pipeline described above, styled as an incident
+response command room rather than a CRUD dashboard — each real agent gets its own
+"workstation" (character, monitor, status), and workstation state is driven entirely
+by the actual investigation workflow, never decorative. Lives in
+[`frontend/`](frontend/) (Next.js 14 App Router, TypeScript, Tailwind, Framer Motion —
+no new backend architecture, no state duplicated from what the backend already owns).
+
+**Demo Replay** (`/`, the default page) needs no backend, no database, no API key. A
+deterministic, clearly-labeled script (`frontend/lib/demo/`) replays the real N+1
+scenario — timeline offsets, deployment/metric/log values, and error types are taken
+directly from [`backend/app/spe/n_plus_one.py`](backend/app/spe/n_plus_one.py), not
+invented — through the full pipeline: Triage → parallel investigation → RCA (competing
+hypotheses) → Verification → Action Planning → a real interactive Approve/Reject
+decision → Final Report. Every screen (`DEMO REPLAY` badge, always visible) is
+demonstration data, never claimed to be live.
+
+**Live mode** (`/incidents`) reads real, persisted incidents from the backend through
+a minimal read/approval API added for exactly this purpose
+([`backend/app/api/incidents.py`](backend/app/api/incidents.py) — `GET /incidents`,
+`GET /incidents/{id}`, `POST /incidents/{id}/approval`; Route → Pydantic validation →
+the *existing* `submit_approval_decision` service → the *existing* repositories → the
+*existing* Postgres schema — no new persistence, no duplicated business logic). An
+Approve/Reject click here is a real HTTP call that persists a real `Approval` row
+(verified: rejecting after a decision is already recorded is safely ignored by the
+same idempotent service Milestone 12 built, exactly as it is when called from the
+graph). Frontend-side field derivations are limited to display concerns only —
+workflow/status labels and per-stage IDLE/RUNNING/SUCCEEDED/FAILED badges computed
+from real persisted fields, never new business logic.
+
+There is currently **no UI action to start a new investigation** — incidents are
+created via Python (`run_incident_workflow`, same as `docs/DEVELOPMENT.md` and this
+README's own "Getting Started" always assumed), then become visible in Live mode.
+Adding a "start investigation" endpoint would require deciding how the backend runs a
+multi-minute graph from an HTTP request (sync vs. a background job) — a real
+architectural decision, deliberately left out of this scope rather than answered
+silently.
+
+**Two known Live-mode fidelity gaps**, both honest consequences of the existing
+schema (not fabrication — see `docs/DECISIONS.md` ADR-025) rather than something a
+frontend change can fix: Triage/Verification's richer fields (summary, confidence,
+reasoning) are read back from the same persisted `ToolCall.output` JSON the graph
+itself already wrote, since neither has a dedicated "full fidelity" table; a Finding's
+individual evidence citations aren't separately queryable today, so its evidence
+count in Live mode is the associated `AgentExecution`'s total rather than a per-finding
+count (Demo Replay's citation counts are illustrative for this same reason).
+
+Run it:
+
+```powershell
+# Demo Replay -- no backend needed
+cd frontend
+npm install
+npm run dev              # http://localhost:3000
+
+# Live mode -- also needs the backend running with real data
+cd backend
+uvicorn app.main:app --reload --port 8000     # separate terminal, from backend/
+# create at least one incident first -- see "Getting Started" step 9
+```
+
+Validation run for this work: `tsc --noEmit`, `next lint`, and `next build` all clean;
+manually verified in-browser (both Demo Replay paths including Approve and Reject,
+and Live mode against a real persisted incident, including a real approval submitted
+through the UI and confirmed via a separate `GET`); zero backend tests regressed
+(`230 passed, 1 skipped`, unchanged).
 
 ---
 

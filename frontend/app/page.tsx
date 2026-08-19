@@ -1,10 +1,30 @@
-export default function Home() {
+"use client";
+
+import { WarRoom } from "@/components/war-room/WarRoom";
+import { DemoControls } from "@/components/war-room/DemoControls";
+import { ModeToggle } from "@/components/war-room/ModeToggle";
+import { useDemoEngine } from "@/lib/demo/useDemoEngine";
+
+/**
+ * Demo Replay — the default landing experience. Fully self-contained:
+ * no backend, no API key, deterministic script grounded in the real
+ * N+1 scenario (backend/app/spe/n_plus_one.py) and this project's
+ * actually-observed agent behavior. See lib/demo/.
+ */
+export default function DemoPage() {
+  const engine = useDemoEngine();
+
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-2 p-8">
-      <h1 className="text-2xl font-semibold">AI Incident Commander</h1>
-      <p className="text-sm text-gray-500">
-        Milestone 1 skeleton — no functionality implemented yet.
-      </p>
-    </main>
+    <div className="flex min-h-screen flex-col">
+      <ModeToggle active="demo" />
+      <div className="flex-1">
+        <WarRoom
+          snapshot={engine.snapshot}
+          awaitingApproval={engine.awaitingApproval}
+          onDecide={engine.decide}
+          footer={<DemoControls engine={engine} />}
+        />
+      </div>
+    </div>
   );
 }
